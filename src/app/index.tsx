@@ -36,29 +36,29 @@ function Icon({ id, size = 24, color = orange }: { id: number; size?: number; co
 }
 
 const apiBase = (process.env.EXPO_PUBLIC_API_URL || 'http://192.168.2.35:3100/api/v1').replace(/\/+$/, '');
-type PatientSession = { displayName: string; accessToken: string; profileId: string; role: string; expiresAt: string | null };
+type PortalSession = { clientId?: string; displayName: string; accessToken: string; profileId: string; role: 'PATIENT' | 'DOCTOR'; expiresAt: string | null; generation: number };
+const doctorClient = process.env.EXPO_PUBLIC_DOCTOR_CLIENT_ID || process.env.EXPO_PUBLIC_CLIENT_ID;
 type Service = { id: string; name: string; departmentName: string; roomId: string | null; priceVnd: number; active: boolean; instructions: string };
 type Doctor = { id: string; displayName: string; bio: string };
 type Slot = { booked?: boolean; id: string; startsAt: string; endsAt: string };
-type Appointment = { id: string; doctorId: string; patientName: string; serviceName: string; doctorName: string;
+type Appointment = { id: string; doctorId: string; encounterId?: string | null; confirmedAt?: string | null; patientName: string; serviceName: string; doctorName: string;
   startsAt: string; endsAt: string; amountVnd: number; status: string; version: number; meetingReady: boolean; holdUntil?: string };
 type Result = { summary: string; orders: { id: string; name: string; expiresAt: string }[] };
 type RequestOptions = { body?: object; key?: string; logout?: boolean };
 type Api = <T>(path: string, options?: RequestOptions) => Promise<T>;
 
 class ApiError extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
+  constructor(message: string, readonly status: number, readonly code?: string) { super(message); }
 }
 function messageOf(error: unknown) {
   return error instanceof ApiError ? error.message : 'Không thể kết nối ADEMAX. Kiểm tra mạng và thử lại.';
 }
-function makeApi(token?: string, expired?: () => void): Api {
+function makeApi(token?: string, expired?: () => void, client = process.env.EXPO_PUBLIC_CLIENT_ID): Api {
   return async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (token) headers.Authorization = 'Bearer ' + token;
     if (options.key) headers['Idempotency-Key'] = options.key;
     if (options.body) headers['Content-Type'] = 'application/json';
-    const client = process.env.EXPO_PUBLIC_CLIENT_ID;
     if (client) headers['X-Client-Id'] = client;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
@@ -73,7 +73,8 @@ function makeApi(token?: string, expired?: () => void): Api {
       if (!res.ok) {
         const fallback = res.status === 401 ? 'Thông tin đăng nhập không hợp lệ.'
           : res.status === 409 ? 'Lịch đã thay đổi. Vui lòng tải lại.' : 'Yêu cầu thất bại (' + res.status + ').';
-        throw new ApiError(typeof json?.error?.message === 'string' ? json.error.message : fallback, res.status);
+        const reason = typeof json?.error?.message === 'string' ? json.error.message : fallback;
+        throw new ApiError(reason + (json?.requestId ? ' · ' + json.requestId : ''), res.status, json?.error?.code);
       }
       if (json?.data == null) throw new ApiError('Phản hồi không hợp lệ.', 502);
       return json.data as T;
@@ -83,7 +84,7 @@ function makeApi(token?: string, expired?: () => void): Api {
 
 const publicApi = makeApi();
 export default function Index() {
-  const [session, setSession] = useState<PatientSession>();
+  const [session, setSession] = useState<PortalSession>();
   const [notice, setNotice] = useState('');
   const expire = useCallback(() => {
     setSession(undefined);
@@ -92,7 +93,7 @@ export default function Index() {
   const api = useCallback<Api>((path, opts) => makeApi(session?.accessToken, () => {
     setSession(current => current === session ? undefined : current);
     setNotice('Phiên không còn hợp lệ. Vui lòng đăng nhập lại.');
-  })(path, opts), [session]);
+  }, session?.clientId)(path, opts), [session]);
   useEffect(() => {
     if (!session?.expiresAt) return;
     const deadline = Date.parse(session.expiresAt);
@@ -103,14 +104,16 @@ export default function Index() {
     return () => { clearInterval(timer); listener.remove(); };
   }, [session, expire]);
   if (!session) return <Login notice={notice} onSuccess={data => { setNotice(''); setSession(data); }} />;
-  return <HomeScreen patient={session.displayName || session.profileId} api={api} logout={async () => {
+  const logout = async () => {
     try { await api('/sessions/current', { logout: true }); }
     catch { setNotice('Đã thoát trên thiết bị. Không thể xác nhận đăng xuất trên máy chủ.'); }
-    setSession(undefined);
-  }} />;
+    setSession(current => current === session ? undefined : current);
+  };
+  if (session.role === 'DOCTOR') return <DoctorPortal session={session} api={api} logout={logout} expire={expire} />;
+  return <HomeScreen patient={session.displayName || session.profileId} api={api} logout={logout} />;
 }
 
-function Login({ onSuccess, notice }: { onSuccess: (session: PatientSession) => void; notice: string }) {
+function Login({ onSuccess, notice }: { onSuccess: (session: PortalSession) => void; notice: string }) {
   const { top, bottom } = useSafeAreaInsets();
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
@@ -134,31 +137,46 @@ function Login({ onSuccess, notice }: { onSuccess: (session: PatientSession) => 
       }
       if (alive) setMode(config.mode);
     }
+
     load().catch(e => { if (alive) setError(messageOf(e)); });
     return () => { alive = false; };
   }, [retry]);
 
-  async function submit() {
+  async function submit(patientId?: string) {
     if (busy || !mode) return;
-    const patientLogin = account.trim();
-    if (!patientLogin || (mode !== 'DEMO' && !password)) {
-      setError(mode === 'DEMO' ? 'Chọn bệnh nhân mẫu.' : 'Vui lòng nhập tài khoản và mật khẩu.');
+    const username = account.trim();
+    if (!patientId && (!username || !password)) {
+      setError('Vui lòng nhập tài khoản và mật khẩu.');
       return;
     }
     setBusy(true);
     setError('');
     try {
-      const body = mode === 'DEMO' ? { patientId: patientLogin } : { patientLogin, password };
-      const data = await publicApi<PatientSession>('/sessions', { body });
-      if (!data.accessToken || !data.profileId || data.role !== 'PATIENT') {
-        setError('Cần tài khoản bệnh nhân hợp lệ.');
+      let clientId = process.env.EXPO_PUBLIC_CLIENT_ID;
+      let data: PortalSession;
+      if (patientId) {
+        data = await publicApi<PortalSession>('/sessions', { body: { patientId } });
+      } else {
+        // Core accepts separate credential shapes. Only its returned role controls navigation.
+        try {
+          clientId = doctorClient;
+          data = await makeApi(undefined, undefined, clientId)<PortalSession>('/sessions', {
+            body: { username, password },
+          });
+        } catch (e) {
+          if (mode !== 'ACCOUNT' || !(e instanceof ApiError) || e.code !== 'INVALID_LOGIN') throw e;
+          clientId = process.env.EXPO_PUBLIC_CLIENT_ID;
+          data = await publicApi<PortalSession>('/sessions', { body: { patientLogin: username, password } });
+        }
+      }
+      if (!data.accessToken || !data.profileId || (data.role !== 'DOCTOR' && data.role !== 'PATIENT')) {
+        setError('Tài khoản không được hỗ trợ trên ứng dụng này.');
         return;
       }
-      onSuccess(data);
-    } catch (e) { setError(messageOf(e)); }
+      onSuccess({ ...data, clientId });
+    } catch (e) { setPassword(''); setError(messageOf(e)); }
     finally { setBusy(false); }
   }
-
   return (
     <ScrollView style={login.page} automaticallyAdjustKeyboardInsets keyboardShouldPersistTaps="handled"
       contentContainerStyle={[login.content, { paddingTop: top + 32, paddingBottom: bottom + 32 }]}>
@@ -169,12 +187,12 @@ function Login({ onSuccess, notice }: { onSuccess: (session: PatientSession) => 
       <View style={login.panel}>
         <Text style={login.title}>Đăng nhập</Text>
         {!!notice && <Text style={s.hint}>{notice}</Text>}
-        {!mode ? <Text style={b.copy}>{error ? 'Không tải được cấu hình.' : 'Đang kết nối…'}</Text> :
-          mode === 'DEMO' ? <>
-            <Text style={login.label}>Chọn bệnh nhân mẫu</Text>
-            {patients.map(person => <TouchableOpacity key={person.id} style={[b.button, { marginTop: 10 }, account === person.id && b.chosen]}
-              onPress={() => setAccount(person.id)}><Text style={account === person.id ? b.white : b.action}>{person.displayName}</Text></TouchableOpacity>)}
-          </> : <>
+        {!mode ? <Text style={b.copy}>{error ? 'Không tải được cấu hình.' : 'Đang kết nối…'}</Text> : <>
+        {mode === 'DEMO' && <>
+          <Text style={login.label}>Chọn bệnh nhân mẫu</Text>
+          {patients.map(person => <TouchableOpacity key={person.id} disabled={busy} style={[b.button, { marginTop: 10 }]}
+            onPress={() => submit(person.id)}><Text style={b.action}>{person.displayName}</Text></TouchableOpacity>)}
+        </>}
         <Text style={login.label}>Tài khoản</Text>
         <TextInput accessibilityLabel="Tài khoản" style={login.input} placeholder="Nhập tài khoản"
           placeholderTextColor="#807976" autoCapitalize="none" autoCorrect={false} autoComplete="username"
@@ -183,10 +201,10 @@ function Login({ onSuccess, notice }: { onSuccess: (session: PatientSession) => 
         <TextInput accessibilityLabel="Mật khẩu" style={login.input} placeholder="Nhập mật khẩu"
           placeholderTextColor="#807976" secureTextEntry autoComplete="current-password" autoCapitalize="none"
           autoCorrect={false} maxLength={128} editable={!busy} value={password} onChangeText={setPassword}
-          returnKeyType="go" onSubmitEditing={submit} />
+          returnKeyType="go" onSubmitEditing={() => submit()} />
           </>}
         {!!error && <Text accessibilityRole="alert" style={login.error}>{error}</Text>}
-        {!!mode && <TouchableOpacity accessibilityRole="button" disabled={busy} onPress={submit}
+        {!!mode && <TouchableOpacity accessibilityRole="button" disabled={busy} onPress={() => submit()}
           style={[login.submit, busy && { opacity: 0.65 }]}>
           <Text style={s.brand}>{busy ? 'Đang đăng nhập…' : 'Đăng nhập'}</Text>
         </TouchableOpacity>}
@@ -195,6 +213,447 @@ function Login({ onSuccess, notice }: { onSuccess: (session: PatientSession) => 
     </ScrollView>
   );
 }
+
+
+// D02–D07. Core owns the appointment status and the encounter ID.
+function clinicDate(offset: number) {
+  const date = vietnamDate(Date.now());
+  date.setDate(date.getDate() + offset);
+  return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-');
+}
+
+function doctorQueue(rows: Appointment[], doctorId: string) {
+  const rank: Record<string, number> = { IN_PROGRESS: 0, CONFIRMED: 1, COMPLETED: 2, CANCELLED: 3, NO_SHOW: 4 };
+  return rows.filter(row => row.doctorId === doctorId && Object.hasOwn(rank, row.status))
+    .sort((a, b) => rank[a.status] - rank[b.status] ||
+      (a.status === 'CONFIRMED' ? Date.parse(b.confirmedAt || '') - Date.parse(a.confirmedAt || '') : 0)
+      || Date.parse(a.startsAt) - Date.parse(b.startsAt));
+}
+
+// Socket.IO v4 JSON events over Engine.IO WebSocket, with HTTP fallback.
+function listenVisits(session: PortalSession, changed: (id: string, version: number) => void, online: (ok: boolean) => void) {
+  let stopped = false;
+  let socket: WebSocket | undefined;
+  let retry: ReturnType<typeof setTimeout>;
+  let watchdog: ReturnType<typeof setTimeout>;
+  function connect() {
+    if (stopped) return;
+    const host = apiBase.replace(/^http/, 'ws').replace(/\/api\/v1$/, '');
+    try {
+      const ws = new WebSocket(host + '/socket.io/?EIO=4&transport=websocket');
+      socket = ws;
+      const arm = () => {
+        clearTimeout(watchdog);
+        watchdog = setTimeout(() => ws.close(), 50000);
+      };
+      arm();
+      ws.onmessage = ({ data }) => {
+        if (stopped || typeof data !== 'string') return;
+        arm();
+        if (data === '2') ws.send('3');
+        else if (data.startsWith('0')) ws.send('40/events,' + JSON.stringify({ accessToken: session.accessToken, clientId: session.clientId }));
+        else if (data.startsWith('40/events,')) online(true);
+        else if (data.startsWith('44/events,') || data.startsWith('41/events')) ws.close();
+        else if (data.startsWith('42/events,')) {
+          try {
+            const [name, event] = JSON.parse(data.slice('42/events,'.length));
+            if (name === 'appointment.changed' && event?.appointmentId && Number.isFinite(event.version))
+              changed(event.appointmentId, event.version);
+          } catch { /* Ignore malformed frames. */ }
+        }
+      };
+      ws.onclose = () => {
+        clearTimeout(watchdog);
+        if (stopped) return;
+        online(false);
+        retry = setTimeout(connect, 10000);
+      };
+    } catch { online(false); }
+  }
+  connect();
+  return () => { stopped = true; clearTimeout(retry); clearTimeout(watchdog); socket?.close(); };
+}
+
+function DrButton({ label, press, disabled, secondary }: {
+  label: string; press: () => void; disabled?: boolean; secondary?: boolean;
+}) {
+  return <TouchableOpacity accessibilityRole="button" disabled={disabled} onPress={press}
+    style={[dr.button, secondary ? dr.outline : dr.orange, disabled && { opacity: 0.48 }]}>
+    <Text style={[dr.bold, !secondary && dr.white]}>{label}</Text>
+  </TouchableOpacity>;
+}
+
+type Draft = { summary: string; labs: string[]; version: number };
+function DoctorPortal({ session, api, logout, expire }: {
+  session: PortalSession; api: Api; logout: () => Promise<void>; expire: () => void;
+}) {
+  const { top, bottom } = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+  const [date, setDate] = useState(() => clinicDate(0));
+  const [filter, setFilter] = useState('');
+  const [rows, setRows] = useState<Appointment[]>([]);
+  const [doctorName, setDoctorName] = useState('');
+  const [visit, setVisit] = useState<Appointment>();
+  const [labs, setLabs] = useState<Service[]>([]);
+  const [labError, setLabError] = useState('');
+  const [result, setResult] = useState<Result>();
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [preview, setPreview] = useState(false);
+  const [opened, setOpened] = useState(false);
+  const [verified, setVerified] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [online, setOnline] = useState(false);
+  const [syncError, setSyncError] = useState('');
+  const [coreError, setCoreError] = useState('Đang kiểm tra Hospital Core…');
+  const [error, setError] = useState('');
+  const [loaded, setLoaded] = useState(false);
+  const [revision, refresh] = useState(0);
+  const lock = useRef(false);
+  const keys = useRef(new Map<string,string>());
+  const versions = useRef(new Map<string,number>());
+  const selectedId = visit?.id;
+  const displayName = session.displayName?.trim();
+  const sessionName = displayName && displayName !== session.profileId ? displayName : '';
+  useEffect(() => {
+    if (!loaded || doctorName || sessionName) return;
+    let active = true;
+    async function findName() {
+      const services = await api<Service[]>('/services?kind=VISIT');
+      for (const service of services) {
+        if (!active) return;
+        const doctors = await api<Doctor[]>('/doctors?serviceId=' + encode(service.id));
+        const name = doctors.find(d => d.id === session.profileId)?.displayName?.trim();
+        if (active && name && name !== session.profileId) {
+          setDoctorName(name);
+          return;
+        }
+      }
+    }
+    findName().catch(() => { /* Keep the queue usable if the directory is unavailable. */ });
+    return () => { active = false; };
+  }, [api, loaded, doctorName, sessionName, session.profileId]);
+  const encounter = visit?.encounterId || '';
+  const draft = drafts[encounter] || { summary: '', labs: [], version: visit?.version ?? 0 };
+  const edit = (patch: Partial<Draft>) => setDrafts(prev => ({ ...prev, [encounter]: { ...draft, ...patch } }));
+  const reload = () => refresh(v => v + 1);
+  const path = '/appointments/' + encode(selectedId || '');
+  const completed = visit?.status === 'COMPLETED';
+  const running = visit?.status === 'IN_PROGRESS';
+  const waiting = visit?.status === 'CONFIRMED';
+  const back = useCallback(() => {
+    if (lock.current) return;
+    setError('');
+    if (preview) setPreview(false);
+    else {
+      setVisit(undefined); setResult(undefined); setOpened(false); setVerified(false);
+    }
+  }, [preview]);
+  useEffect(() => {
+    const handle = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (!selectedId) return false;
+      back(); return true;
+    });
+    return () => handle.remove();
+  }, [selectedId, back]);
+
+  useEffect(() => {
+    let alive = true;
+    let syncing = false;
+    let queued = false;
+    let connected = false;
+    let needsRetry = false;
+    let checking = false;
+    setOnline(false);
+    async function sync() {
+      if (!alive || lock.current) return;
+      if (syncing) { queued = true; return; }
+      syncing = true;
+      try {
+        const list = await api<Appointment[]>('/appointments?date=' + date);
+        if (!alive || lock.current) return;
+        const ordered = doctorQueue(list, session.profileId);
+        const name = ordered.find(a => a.doctorName?.trim() && a.doctorName.trim() !== session.profileId)?.doctorName;
+        if (name) setDoctorName(name.trim());
+        for (const a of ordered) versions.current.set(a.id, Math.max(a.version, versions.current.get(a.id) || 0));
+        setRows(old => ordered.map(a => old.find(r => r.id === a.id && r.version > a.version) || a));
+        if (selectedId) {
+          const item = await api<Appointment>(path);
+          if (!alive || lock.current) return;
+          if (item.doctorId !== session.profileId || item.id !== selectedId) throw new ApiError('Lịch không thuộc tài khoản này.', 403);
+          setVisit(old => old?.id === item.id && item.version >= old.version ? item : old);
+        }
+        needsRetry = false;
+        setLoaded(true); setSyncError('');
+      } catch (e) { needsRetry = true; if (alive) setSyncError(messageOf(e)); }
+      finally {
+        syncing = false;
+        if (queued && alive) { queued = false; void sync(); }
+      }
+    }
+    async function checkCore() {
+      if (checking) return;
+      checking = true;
+      try {
+        const status = await makeApi(undefined, undefined, session.clientId)<{ generation: number; ready: boolean }>('/status');
+        if (!alive) return;
+        if (status.generation !== session.generation) { expire(); return; }
+        setCoreError(status.ready ? '' : 'Hospital Core chưa sẵn sàng.');
+      } catch (e) { if (alive) setCoreError(messageOf(e)); }
+      finally { checking = false; }
+    }
+    const stop = listenVisits(session, (id, version) => {
+      if (version > (versions.current.get(id) || 0)) void sync();
+    }, ok => {
+      connected = ok; setOnline(ok); void sync();
+    });
+    void checkCore(); void sync();
+    const health = setInterval(checkCore, 5000);
+    const timer = setInterval(() => { if ((!connected || needsRetry) && AppState.currentState !== 'background') void sync(); }, 3000);
+    const resume = () => { setCoreError('Đang kiểm tra Hospital Core…'); void checkCore(); void sync(); };
+    const listener = AppState.addEventListener('change', state => { if (state === 'active') resume(); });
+    if (Platform.OS === 'web') window.addEventListener('focus', resume);
+    return () => {
+      alive = false; stop(); clearInterval(timer); clearInterval(health); listener.remove();
+      if (Platform.OS === 'web') window.removeEventListener('focus', resume);
+    };
+  }, [api, date, selectedId, path, session, expire, revision]);
+
+  useEffect(() => {
+    let alive = true;
+    if (running) {
+      setLabError('');
+      api<Service[]>('/services?kind=LAB').then(items => {
+        if (alive) setLabs(items.filter(item => item.active !== false));
+      }).catch(e => { if (alive) setLabError(messageOf(e)); });
+    }
+    if (completed) {
+      setPreview(false);
+      if (encounter) setDrafts(old => {
+        if (!old[encounter]) return old;
+        const copy = { ...old }; delete copy[encounter]; return copy;
+      });
+      api<Result>(path + '/result').then(data => {
+        if (alive) { setResult(data); setError(''); }
+      }).catch(e => { if (alive) setError(messageOf(e)); });
+    }
+    return () => { alive = false; };
+  }, [api, running, completed, encounter, path, revision]);
+
+  async function submit(action: 'meeting' | 'start' | 'complete') {
+    if (!visit || lock.current || syncError || coreError) return;
+    if (action === 'start' && (!verified || !waiting)) return;
+    if (action === 'complete' && (!running || !encounter || !preview || !draft.summary.trim()
+      || draft.version !== visit.version || draft.labs.length > 5)) return;
+    lock.current = true; setBusy(true); setError('');
+    try {
+      if (action === 'meeting') {
+        const { joinUrl } = await api<{ joinUrl: string }>(path + '/meeting');
+        if (!/^(https:\/\/|sips?:)/i.test(joinUrl)) throw new ApiError('Liên kết Cisco không hợp lệ.', 503);
+        if (Platform.OS === 'web') {
+          const tab = window.open('about:blank', '_blank');
+          if (!tab) throw new ApiError('Cho phép cửa sổ bật lên rồi mở lại Cisco.', 503);
+          tab.opener = null;
+          tab.location.replace(joinUrl);
+        } else await Linking.openURL(joinUrl);
+        setOpened(true);
+        return;
+      }
+      const endpoint = action === 'start' ? path + '/start' : '/encounters/' + encode(encounter) + '/complete';
+      const body = action === 'start' ? { version: visit.version } :
+        { version: visit.version, summary: draft.summary.trim(), labServiceIds: draft.labs };
+      const identity = JSON.stringify([endpoint, body]);
+      const key = keys.current.get(identity) || uuid.v4();
+      keys.current.set(identity, key);
+      const saved = await api<{ appointment: Appointment; encounterId?: string; result?: Result }>(endpoint, { body, key });
+      if (saved.appointment?.id !== selectedId) throw new ApiError('Cần kiểm tra lại trạng thái lịch.', 502);
+      setVisit({ ...saved.appointment, encounterId: saved.encounterId || saved.appointment.encounterId });
+      setPreview(false);
+      if (action === 'complete') setResult(saved.result);
+      keys.current.delete(identity);
+    } catch (e) {
+      setError(messageOf(e));
+      setPreview(false);
+      if (action === 'start') setVerified(false);
+      if (action !== 'meeting') {
+        // A lost response may hide a committed start or completion.
+        try {
+          const latest = await api<Appointment>(path);
+          if (latest.id === selectedId && latest.doctorId === session.profileId && latest.version >= visit.version) {
+            setVisit(latest);
+            if (latest.status === 'COMPLETED' || (action === 'start' && latest.status === 'IN_PROGRESS')) setError('');
+          }
+        } catch (failure) { setSyncError(messageOf(failure)); }
+      }
+    } finally {
+      lock.current = false; setBusy(false);
+      if (action !== 'meeting') reload();
+    }
+  }
+
+  function changeDay(offset: number) {
+    const d = new Date(date + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() + offset);
+    const next = offset ? d.toISOString().slice(0,10) : clinicDate(0);
+    if (next === date) return reload();
+    setLoaded(false); setRows([]); setDate(next); setSyncError('');
+  }
+  const filtered = rows.filter(row => !filter || row.status === filter);
+  const title = !visit ? 'Lịch khám' : completed ? 'Hồ sơ đã lưu' : running ?
+    (preview ? 'Xác nhận kết quả' : 'Ghi kết quả') : opened ? 'Hội chẩn video' : 'Chi tiết lịch khám';
+  const stale = running && draft.version !== visit?.version;
+  const blocked = busy || !!syncError || !!coreError;
+  const dateText = date.split('-').reverse().join('/');
+  return <View style={{ flex: 1, backgroundColor: '#FFF7F1' }}>
+    <View style={[dr.orange, { paddingTop: top + 12, paddingBottom: 14 }]}>
+      <View style={[dr.wrap, s.row, { gap: 12 }]}>
+        <View style={[s.circle, s.logo]}>
+          <Image accessibilityLabel="Logo ADEMAX" source={{ uri: logo }} resizeMode="contain"
+            style={{ width: 36, height: 36 }} />
+        </View>
+        <View style={{ flex: 1 }}>
+          <Text style={[dr.bold, dr.white]}>BỆNH VIỆN ADEMAX</Text>
+          <Text style={dr.white}>{doctorName || sessionName || 'Bác sĩ'}</Text>
+        </View>
+        <TouchableOpacity disabled={busy} style={dr.tab} onPress={logout}><Text style={dr.white}>Đăng xuất</Text></TouchableOpacity>
+      </View>
+    </View>
+    <ScrollView key={selectedId ? title : 'queue'} automaticallyAdjustKeyboardInsets keyboardShouldPersistTaps="handled"
+      contentContainerStyle={[dr.wrap, { gap: 14, paddingTop: 18, paddingBottom: bottom + 40 }]}>
+      <View style={[s.row, { gap: 12 }]}>
+        {!!visit && <DrButton secondary label="‹ Quay lại" disabled={busy} press={back} />}
+        <Text style={[dr.title, { flex: 1 }]}>{title}</Text>
+        <TouchableOpacity disabled={busy} onPress={reload} accessibilityLabel="Tải lại" style={dr.tab}>
+          <Text style={{ fontSize: 26, color: orange }}>↻</Text>
+        </TouchableOpacity>
+      </View>
+      {!!(coreError || syncError) && <Text style={login.error}>{coreError || syncError} · Đang đồng bộ lại</Text>}
+      {!!error && <Text style={login.error}>{error}</Text>}
+      {!visit ? <>
+        <View style={dr.panel}>
+          <View style={[s.row, { justifyContent: 'space-between' }]}>
+            <DrButton secondary label="‹" press={() => changeDay(-1)} />
+            <TouchableOpacity onPress={() => changeDay(0)} style={{ alignItems: 'center', gap: 3 }}>
+              <Text style={dr.bold}>{dateText}</Text>
+              <Text style={dr.accent}>{date === clinicDate(0) ? 'Hôm nay' : 'Về hôm nay'}</Text>
+            </TouchableOpacity>
+            <DrButton secondary label="›" press={() => changeDay(1)} />
+          </View>
+          <View style={{ gap: 8 }}>
+            {[['','CONFIRMED','IN_PROGRESS'],['COMPLETED','CANCELLED','NO_SHOW']].map(group =>
+              <View key={group[0]} style={dr.filterRow}>
+                {group.map(code =>
+                  <TouchableOpacity key={code} onPress={() => setFilter(code)} accessibilityState={{ selected: filter === code }}
+                    style={[dr.filterCell, filter === code && dr.orange]}>
+                    <Text numberOfLines={1} adjustsFontSizeToFit style={[dr.filterText, filter === code && dr.white]}>
+                      {code ? statusNames[code] : 'Tất cả'} · {code ? rows.filter(r => r.status === code).length : rows.length}
+                    </Text>
+                  </TouchableOpacity>)}
+              </View>)}
+          </View>
+        </View>
+        <Text style={dr.muted}>{online ? '● Trực tuyến' : 'Tự cập nhật mỗi 3 giây'}   ·   {filtered.length} lịch khám</Text>
+        {!filtered.length && !syncError && <Text style={dr.muted}>{loaded ? 'Không có lịch phù hợp.' : 'Đang tải lịch…'}</Text>}
+        {filtered.map(row => <TouchableOpacity key={row.id} style={dr.panel} onPress={() => {
+          setError(''); setVisit(row); setOnline(false);
+        }}>
+          <View style={[s.row, { justifyContent: 'space-between' }]}>
+            <Text style={dr.accent}>{slotLabel(row)}</Text>
+            <Text style={dr.badge}>{statusNames[row.status]}</Text>
+          </View>
+          <Text style={dr.name}>{row.patientName}</Text>
+          <Text style={dr.muted}>{row.serviceName}   ›</Text>
+        </TouchableOpacity>)}
+      </> : <>
+        <View style={dr.panel}>
+          <Text style={dr.accent}>{statusNames[visit.status]}  ·  {dateText}  ·  {slotLabel(visit)}</Text>
+          <Text style={dr.name}>{visit.patientName}</Text>
+          <Text style={dr.muted}>{visit.serviceName}</Text>
+          <Text style={dr.muted}>{visit.doctorName}</Text>
+        </View>
+        {(waiting || running) && !preview && <View style={dr.panel}>
+          <Text style={dr.bold}>Hội chẩn Cisco</Text>
+          <DrButton secondary={running || opened} label={opened || running ? 'Mở lại Cisco' : 'Mở phòng Cisco'}
+            disabled={blocked} press={() => submit('meeting')} />
+          {waiting && opened && <>
+            <TouchableOpacity style={dr.chip} disabled={busy} onPress={() => setVerified(!verified)}>
+              <Text style={dr.bold}>{verified ? '☑' : '☐'}  Đã kiểm tra âm thanh và hình ảnh hai chiều với bệnh nhân</Text>
+            </TouchableOpacity>
+            <DrButton label="Bắt đầu khám" disabled={blocked || !verified} press={() => submit('start')} />
+          </>}
+        </View>}
+        {running && !encounter && <Text style={login.error}>Chưa nhận được mã phiên khám. Hãy tải lại lịch.</Text>}
+        {running && !!encounter && <>
+          {stale && <DrButton secondary label="Lịch đã cập nhật · Xem lại bản nháp" press={() => {
+            setPreview(false); edit({ version: visit.version });
+          }} />}
+          {!preview ? <>
+            <View style={{ flexDirection: width >= 800 ? 'row' : 'column', gap: 14 }}>
+              <View style={[dr.panel, width >= 800 && { flex: 1 }]}>
+                <Text style={dr.bold}>Kết luận khám *</Text>
+                <TextInput style={dr.input} multiline maxLength={2000} textAlignVertical="top" placeholder="Nhập kết quả khám"
+                  value={draft.summary} onChangeText={summary => edit({ summary })} />
+                <Text style={dr.muted}>{draft.summary.length}/2000</Text>
+                <DrButton secondary label="Điền kết quả mẫu" press={() => edit({ summary: 'Đã hoàn tất phiên mẫu' })} />
+              </View>
+              <View style={[dr.panel, width >= 800 && { flex: 1 }]}>
+                <Text style={dr.bold}>Chỉ định xét nghiệm · {draft.labs.length}/5</Text>
+                {!!labError && <DrButton secondary label="Tải lại xét nghiệm" press={reload} />}
+                {labs.map(item => {
+                  const checked = draft.labs.includes(item.id);
+                  const disabled = !checked && draft.labs.length >= 5;
+                  return <TouchableOpacity key={item.id} disabled={disabled} accessibilityRole="checkbox" accessibilityState={{ checked, disabled }}
+                    style={[dr.chip, checked && dr.tint, disabled && { opacity: 0.45 }]}
+                    onPress={() => edit({ labs: checked ? draft.labs.filter(id => id !== item.id) : [...draft.labs, item.id] })}>
+                    <Text style={checked ? dr.accent : dr.muted}>{checked ? '☑' : '☐'}  {item.name}{item.id === 'L01' ? ' · L01' : ''}</Text>
+                  </TouchableOpacity>;
+                })}
+              </View>
+            </View>
+            <DrButton label="Xem trước kết quả" disabled={blocked || stale || !draft.summary.trim()} press={() => setPreview(true)} />
+          </> : <View style={dr.panel}>
+            <Text style={dr.bold}>Kết luận</Text>
+            <Text style={dr.muted}>{draft.summary.trim()}</Text>
+            <Text style={dr.bold}>Chỉ định xét nghiệm · {draft.labs.length}</Text>
+            {draft.labs.map(id => <Text key={id} style={dr.muted}>{labs.find(l => l.id === id)?.name || id}</Text>)}
+            <DrButton label={busy ? 'Đang lưu…' : 'Xác nhận và hoàn tất phiên'} disabled={blocked || stale} press={() => submit('complete')} />
+            <DrButton secondary disabled={busy} label="Chỉnh sửa" press={back} />
+          </View>}
+        </>}
+        {completed && <View style={dr.panel}>
+          {result ? <>
+            <Text style={dr.bold}>Kết luận đã lưu</Text>
+            <Text selectable style={dr.muted}>{result.summary}</Text>
+            <Text style={dr.bold}>Phiếu xét nghiệm · {result.orders.length}</Text>
+            {result.orders.map(order => <Text key={order.id} style={dr.muted}>{order.name} · {order.id}</Text>)}
+          </> : <DrButton label="Tải kết quả đã lưu" press={reload} />}
+          <DrButton secondary label="Về danh sách lịch khám" press={back} />
+        </View>}
+      </>}
+    </ScrollView>
+  </View>;
+}
+
+const dr = StyleSheet.create({
+  wrap: { width: '100%', maxWidth: 960, alignSelf: 'center', paddingHorizontal: 16 },
+  panel: { backgroundColor: 'white', borderRadius: 18, padding: 18, gap: 12, borderColor: '#F1DED2', borderWidth: 1 },
+  tab: { alignItems: 'center', justifyContent: 'center', minWidth: 48, minHeight: 48, borderRadius: 10, paddingHorizontal: 8 },
+  filterRow: { flexDirection: 'row', gap: 8 },
+  filterCell: { flex: 1, minWidth: 0, height: 48, paddingHorizontal: 3, justifyContent: 'center', borderRadius: 12, backgroundColor: '#F7F5F3' },
+  filterText: { color: gray, fontSize: 13, textAlign: 'center' },
+  chip: { borderRadius: 12, backgroundColor: '#F7F5F3', paddingHorizontal: 13, minHeight: 48, justifyContent: 'center', paddingVertical: 8 },
+  input: { borderRadius: 12, borderWidth: 1, borderColor: '#D6C7BE', padding: 14, minHeight: 150, fontSize: 16, color: '#292321' },
+  title: { fontSize: 22, fontWeight: '700', color: '#292321' },
+  name: { fontSize: 18, fontWeight: '700', color: '#292321' },
+  bold: { fontSize: 15, fontWeight: '600', color: '#342E2A' },
+  muted: { fontSize: 14, lineHeight: 21, color: gray },
+  white: { color: 'white', fontWeight: '600' },
+  orange: { backgroundColor: orange },
+  tint: { backgroundColor: '#FFEBDD' },
+  accent: { color: '#B83A0B', fontWeight: '700' },
+  badge: { backgroundColor: '#FFF1E6', color: '#A13E16', fontWeight: '600', padding: 8, borderRadius: 8 },
+  button: { alignItems: 'center', justifyContent: 'center', minWidth: 48, minHeight: 48, padding: 10, borderRadius: 12 },
+  outline: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#DBCBC2' },
+});
 
 const login = StyleSheet.create({
   page: { flex: 1, backgroundColor: '#FFF2E9', backgroundImage: 'linear-gradient(165deg, #FFFFFF 12%, #FFF2E9 65%, #FFD6BD 100%)' },
@@ -218,7 +677,7 @@ function Action({ title, onPress, disabled = false }: { title: string; onPress: 
 }
 
 const statusNames: Record<string, string> = {
-  PENDING_PAYMENT: 'Đã đặt lịch · Chờ thanh toán', CONFIRMED: 'Đã xác nhận',
+  PENDING_PAYMENT: 'Đã đặt lịch · Chờ thanh toán', CONFIRMED: 'Đã hẹn',
   CANCELLED: 'Đã hủy', EXPIRED: 'Hết hạn', IN_PROGRESS: 'Đang khám', COMPLETED: 'Đã khám',
   NO_SHOW: 'Vắng mặt',
 };
@@ -956,6 +1415,34 @@ function PaymentCountdown({ deadline, expire }: { deadline: number; expire: () =
   );
 }
 
+async function confirmDemoPayment(api: Api, saved: Appointment, keys: Map<string, string>) {
+  const path = '/appointments/' + encode(saved.id);
+  const retry = keys.get(saved.id);
+  let current = retry ? await api<Appointment>(path) : saved;
+  if (current.id !== saved.id) throw new ApiError('Không xác định được lịch vừa đặt.', 502);
+  if (current.status === 'PENDING_PAYMENT') {
+    const key = retry || uuid.v4();
+    keys.set(saved.id, key);
+    try {
+      const payment = await api<{ appointment: Appointment }>(path + '/payments', {
+        key, body: { outcome: 'SUCCESS' },
+      });
+      current = payment.appointment;
+    } catch (e) {
+      // A timeout can occur after Core has already confirmed the payment.
+      current = await api<Appointment>(path);
+      if (current.status === 'PENDING_PAYMENT') throw new ApiError(messageOf(e), 502);
+    }
+  }
+  if (current?.id === saved.id && ['CANCELLED', 'EXPIRED'].includes(current.status)) {
+    throw new ApiError('Lịch đã hết hạn hoặc bị hủy.', 409);
+  }
+  if (current?.id !== saved.id || current.status !== 'CONFIRMED') {
+    throw new ApiError('Chưa xác nhận được thanh toán mô phỏng. Kiểm tra mục Lịch khám.', 502);
+  }
+  return current;
+}
+
 function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
   onSaved: (appointment: Appointment) => void;
   onTimeout: () => void;
@@ -979,6 +1466,8 @@ function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
   const [submitting, setSubmitting] = useState(false);
   const locked = useRef(false);
   const holdKeys = useRef(new Map<string,string>());
+  const paymentKeys = useRef(new Map<string,string>());
+  const createdVisits = useRef(new Map<string, Appointment>());
   const [review, setReview] = useState(false);
   const [confirmed, setConfirmed] = useState<Appointment>();
   const [showTimes, setShowTimes] = useState(false);
@@ -1132,13 +1621,18 @@ function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
           }
           const key = retryKey || uuid.v4();
           holdKeys.current.set(identity, key);
-          const saved = await api<Appointment>('/appointments', { body, key });
+          const saved = createdVisits.current.get(identity) ?? await api<Appointment>('/appointments', { body, key });
           if (!saved?.id || !saved.status || !Number.isFinite(Date.parse(saved.startsAt)) || !Number.isFinite(Date.parse(saved.endsAt))) throw new ApiError('Kiểm tra mục Lịch khám trước khi thử lại.', 502);
-          onSaved(saved);
-          setConfirmed(saved);
+          createdVisits.current.set(identity, saved);
+          const paid = await confirmDemoPayment(api, saved, paymentKeys.current);
+          onSaved(paid);
+          setConfirmed(paid);
           setReview(false);
         } catch (e) {
           if (e instanceof ApiError && e.status === 409) {
+            const identity = JSON.stringify({ serviceId: choice.service.id, slotId: slot.id });
+            holdKeys.current.delete(identity);
+            createdVisits.current.delete(identity);
             setScheduleNotice('Không thể đặt lịch. Lịch vừa thay đổi, vui lòng chọn lại giờ.');
             setSlot(undefined);
             setReview(false);
@@ -1174,9 +1668,7 @@ function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
 
   const [failed, setFailed] = useState(false);
   if (confirmed) {
-    const pendingPayment = confirmed.status === 'PENDING_PAYMENT';
-    const title = pendingPayment || confirmed.status === 'CONFIRMED'
-      ? 'Đặt lịch thành công' : statusNames[confirmed.status] || confirmed.status;
+    const title = 'Đặt lịch thành công';
     const details = [
       ['👤  Họ tên', confirmed.patientName || patient],
       ['📅  Ngày khám', bookingDays(new Date(confirmed.startsAt))[0].full],
@@ -1496,7 +1988,7 @@ function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
               <View style={[s.row, c.reviewNote]}>
                 <Text style={[b.active, { fontSize: 20, color: '#0277BD' }]}>ⓘ</Text>
                 <Text style={[s.flex, b.copy, { fontStyle: 'italic', color: '#03699F' }]}>
-                  {problem || (submitting ? 'Đang gửi yêu cầu đặt lịch…' : 'Sau khi đặt lịch thành công, bạn sẽ nhận được thông báo xác nhận.')}
+                  {problem || (submitting ? 'Đang đặt lịch và thanh toán mô phỏng…' : 'Xác nhận đặt lịch sẽ tự động thanh toán mô phỏng. Không chuyển tiền thật.')}
                 </Text>
               </View>
             </ScrollView>
