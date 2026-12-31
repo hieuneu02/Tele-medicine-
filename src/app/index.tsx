@@ -1,4 +1,4 @@
-﻿import { useMemo, useEffect, useState, useRef, useCallback } from 'react';
+import { useMemo, useEffect, useState, useRef, useCallback } from 'react';
 import { uuid } from 'expo-modules-core';
 import {
   AppState, BackHandler, Clipboard, Image, Keyboard, Linking, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
@@ -39,8 +39,8 @@ const apiBase = (process.env.EXPO_PUBLIC_API_URL || 'http://192.168.2.35:3100/ap
 type PatientSession = { displayName: string; accessToken: string; profileId: string; role: string; expiresAt: string | null };
 type Service = { id: string; name: string; departmentName: string; roomId: string | null; priceVnd: number; active: boolean; instructions: string };
 type Doctor = { id: string; displayName: string; bio: string };
-type Slot = { id: string; startsAt: string; endsAt: string };
-type Appointment = { id: string; patientName: string; serviceName: string; doctorName: string;
+type Slot = { booked?: boolean; id: string; startsAt: string; endsAt: string };
+type Appointment = { id: string; doctorId: string; patientName: string; serviceName: string; doctorName: string;
   startsAt: string; endsAt: string; amountVnd: number; status: string; version: number; meetingReady: boolean; holdUntil?: string };
 type Result = { summary: string; orders: { id: string; name: string; expiresAt: string }[] };
 type RequestOptions = { body?: object; key?: string; logout?: boolean };
@@ -339,20 +339,37 @@ function PatientPanel({ title, api, close, patient, logout }: {
   </View>;
 }
 
-function nextVisit(rows: Appointment[], now: number) {
-  return rows.filter(row =>
+function activeVisits(rows: Appointment[], now: number) {
+  const latest = new Map<string, Appointment>();
+  for (const row of rows) {
+    const prior = latest.get(row.id);
+    if (!prior || row.version >= prior.version) latest.set(row.id, row);
+  }
+  return Array.from(latest.values()).filter(row =>
     row.status === 'IN_PROGRESS' ||
     (Date.parse(row.endsAt) > now && (row.status === 'CONFIRMED' ||
       (row.status === 'PENDING_PAYMENT' && (!row.holdUntil || Date.parse(row.holdUntil) > now))))
-  ).sort((a, b) => Number(b.status === 'IN_PROGRESS') - Number(a.status === 'IN_PROGRESS')
-    || Date.parse(a.startsAt) - Date.parse(b.startsAt))[0];
+  ).sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt));
 }
 
-function homeVisits(rows: Appointment[], recentId: string | undefined, now: number) {
-  const nearest = nextVisit(rows, now);
-  const recent = nextVisit(rows.filter(row => row.id === recentId), now);
-  if (!nearest) return [];
-  return recent && recent.id !== nearest.id ? [recent, nearest] : [nearest];
+function overlapsVisit(slot: Slot, visits: Appointment[], doctorId: string) {
+  return visits.some(visit => visit.doctorId === doctorId && Date.parse(slot.startsAt) < Date.parse(visit.endsAt)
+    && Date.parse(slot.endsAt) > Date.parse(visit.startsAt));
+}
+
+function mergeBookedSlots(slots: Slot[], visits: Appointment[], doctorId: string): Slot[] {
+  const list = slots.map(slot => ({
+    ...slot, booked: !!slot.booked || overlapsVisit(slot, visits, doctorId),
+  }));
+  // /slots may omit reserved times. availableSessions filters by day and sorts the merged list.
+  for (const visit of visits) {
+    if (visit.doctorId !== doctorId) continue;
+    const { startsAt, endsAt } = visit;
+    if (list.some(slot => Date.parse(slot.startsAt) === Date.parse(startsAt)
+      && Date.parse(slot.endsAt) === Date.parse(endsAt))) continue;
+    list.push({ id: 'booked:' + visit.id, startsAt, endsAt, booked: true });
+  }
+  return list;
 }
 
 function RemoteVisit({ api, rows, recentId, onSync }: {
@@ -398,7 +415,7 @@ function RemoteVisit({ api, rows, recentId, onSync }: {
     return () => { active = false; listener.remove(); clearInterval(timer); };
   }, [api, recentId, onSync, retry]);
 
-  const visits = homeVisits(rows, recentId, now);
+  const visits = activeVisits(rows, now);
   if (!visits.length && !error) return null;
   return <View style={[s.card, { padding: 16 }]}>
     <Text style={s.title}>Lịch khám từ xa</Text>
@@ -410,7 +427,6 @@ function RemoteVisit({ api, rows, recentId, onSync }: {
         </View>
         <Text style={[s.hint, { marginTop: 6 }]}>{visit.serviceName} · {visit.doctorName}</Text>
         <ReceiptRoom key={visit.status + ':' + visit.meetingReady} api={api} appointment={visit} />
-        <Text style={s.hint}>{statusNames[visit.status] || visit.status}</Text>
       </View>
     ))}
     {error && <Action title="Chưa đồng bộ được lịch · Thử lại" onPress={() => setRetry(n => n + 1)} />}
@@ -731,7 +747,7 @@ function availableSessions(slots: Slot[], date: string, now: Date) {
     .map(slot => ({ ...slot, label: slotLabel(slot), from: localTime(slot.startsAt) }));
   return [
     { label: 'Buổi sáng', times: times.filter(t => t.from < '12:00') },
-    { label: 'Buổi chiều', times: times.filter(t => t.from >= '12:00' && t.from < '18:00') },
+    { label: 'Buổi chiều', times: times.filter(t => t.from >= '13:30' && t.from < '17:00' && localTime(t.endsAt) <= '17:00') },
     { label: 'Buổi tối', times: times.filter(t => t.from >= '18:00') },
   ].filter(group => group.times.length);
 }
@@ -832,8 +848,8 @@ function TimeSheet({ date, facility, choice, time, close, select, available, loa
                   const selected = time === slot.label;
                   return (
                     <TouchableOpacity key={slot.id} accessibilityRole="button"
-                      accessibilityState={{ selected }} onPress={() => select(slot)}
-                      style={[b.slot, selected && b.chosen]}>
+                      disabled={slot.booked} accessibilityState={{ selected, disabled: slot.booked }} onPress={() => select(slot)}
+                      style={[b.slot, selected && b.chosen, slot.booked && b.bookedSlot]}>
                       <View style={[s.row, { gap: 5 }]}>
                         <ClockIcon size={13} color={selected ? 'white' : gray} />
                         <Text numberOfLines={1} adjustsFontSizeToFit
@@ -841,7 +857,7 @@ function TimeSheet({ date, facility, choice, time, close, select, available, loa
                           {slot.label}
                         </Text>
                       </View>
-
+                      {slot.booked && <Text style={b.bookedLabel}>Đã được đặt</Text>}
                     </TouchableOpacity>
                   );
                 })}
@@ -978,7 +994,7 @@ function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
   const schedule = currentResult?.slots ?? [];
   const scheduleError = currentResult?.error ?? '';
   const available = availableSessions(schedule, date, now);
-  const canPickTime = available.length > 0;
+  const canPickTime = available.some(group => group.times.some(item => !item.booked));
   const noSlots = !!currentResult && !scheduleError && !canPickTime;
 
   useEffect(() => {
@@ -986,11 +1002,16 @@ function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
     let alive = true;
     const hintTimer = setTimeout(() => setSlowRequest(request), 500);
     setProblem('');
-    fetchSlots(request.api, request.choice, request.date).then(list => {
+    Promise.all([
+      fetchSlots(request.api, request.choice, request.date),
+      request.api<Appointment[]>('/appointments'),
+    ]).then(([slots, rows]) => {
       if (!alive) return;
-      if (!Array.isArray(list)) throw new ApiError('Danh sách giờ khám không hợp lệ.', 502);
+      if (!Array.isArray(slots) || !Array.isArray(rows)) throw new ApiError('Danh sách giờ khám không hợp lệ.', 502);
       setNow(new Date());
-      setSlot(previous => list.find(item => item.id === previous?.id));
+      const visits = activeVisits(rows, Date.now());
+      const list = mergeBookedSlots(slots, visits, request.choice.doctor.id);
+      setSlot(previous => list.find(item => !item.booked && item.id === previous?.id));
       setResult({ request, slots: list, error: '' });
     }).catch(e => {
       if (!alive) return;
@@ -1100,7 +1121,16 @@ function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
         try {
           const body = { serviceId: choice.service.id, slotId: slot.id };
           const identity = JSON.stringify(body);
-          const key = holdKeys.current.get(identity) || uuid.v4();
+          const retryKey = holdKeys.current.get(identity);
+          // Retry an uncertain POST with its original idempotency key.
+          if (!retryKey) {
+            const visits = activeVisits(await api<Appointment[]>('/appointments'), Date.now());
+            if (overlapsVisit(slot, visits, choice.doctor.id) || Date.parse(slot.startsAt) <= Date.now()) {
+              throw new ApiError('Khung giờ không còn trống.', 409);
+            }
+            if (!secondsLeft(deadline)) return;
+          }
+          const key = retryKey || uuid.v4();
           holdKeys.current.set(identity, key);
           const saved = await api<Appointment>('/appointments', { body, key });
           if (!saved?.id || !saved.status || !Number.isFinite(Date.parse(saved.startsAt)) || !Number.isFinite(Date.parse(saved.endsAt))) throw new ApiError('Kiểm tra mục Lịch khám trước khi thử lại.', 502);
@@ -1330,7 +1360,7 @@ function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
                 onPress={() => {
                   const current = new Date();
                   setNow(current);
-                  if (availableSessions(schedule, date, current).length) setShowTimes(true);
+                  if (availableSessions(schedule, date, current).some(group => group.times.some(item => !item.booked))) setShowTimes(true);
                 }}
                 style={[b.button, { marginTop: 10, minHeight: 55, borderWidth: 0,
                   backgroundColor: !canPickTime ? '#e1e1e1' : time ? '#f7f7f7' : orange }]}>
@@ -1489,7 +1519,7 @@ function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
           close={() => setShowTimes(false)} select={value => {
             const current = new Date();
             setNow(current);
-            if (Date.parse(value.startsAt) <= current.getTime()) return;
+            if (value.booked || Date.parse(value.startsAt) <= current.getTime()) return;
             setScheduleNotice('');
             setSlot(value);
             setShowTimes(false);
