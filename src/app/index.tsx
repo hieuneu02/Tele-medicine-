@@ -1,4 +1,5 @@
-﻿import { useEffect, useState } from 'react';
+﻿import { useMemo, useEffect, useState, useRef, useCallback } from 'react';
+import { uuid } from 'expo-modules-core';
 import {
   AppState, BackHandler, Clipboard, Image, Keyboard, Linking, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
   useWindowDimensions,
@@ -34,71 +35,128 @@ function Icon({ id, size = 24, color = orange }: { id: number; size?: number; co
     style={{ width: size, height: size, tintColor: color }} />;
 }
 
-const apiBase = process.env.EXPO_PUBLIC_API_URL || 'http://192.168.2.35:3100/api/v1';
-type PatientSession = { username: string; accessToken: string; profileId: string; expiresAt: string | null };
+const apiBase = (process.env.EXPO_PUBLIC_API_URL || 'http://192.168.2.35:3100/api/v1').replace(/\/+$/, '');
+type PatientSession = { displayName: string; accessToken: string; profileId: string; role: string; expiresAt: string | null };
+type Service = { id: string; name: string; departmentName: string; roomId: string | null; priceVnd: number; active: boolean; instructions: string };
+type Doctor = { id: string; displayName: string; bio: string };
+type Slot = { id: string; startsAt: string; endsAt: string };
+type Appointment = { id: string; patientName: string; serviceName: string; doctorName: string;
+  startsAt: string; endsAt: string; amountVnd: number; status: string; version: number; meetingReady: boolean; holdUntil?: string };
+type Result = { summary: string; orders: { id: string; name: string; expiresAt: string }[] };
+type RequestOptions = { body?: object; key?: string; logout?: boolean };
+type Api = <T>(path: string, options?: RequestOptions) => Promise<T>;
 
-export default function Index() {
-  const [session, setSession] = useState<PatientSession>();
-  const [demoName, setDemoName] = useState<string>();
-  if (demoName) return <HomeScreen patient={demoName} />;
-  if (!session) return <Login onSuccess={setSession} onDemo={setDemoName} />;
-  return <HomeScreen patient={session.username} />;
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+function messageOf(error: unknown) {
+  return error instanceof ApiError ? error.message : 'Không thể kết nối ADEMAX. Kiểm tra mạng và thử lại.';
+}
+function makeApi(token?: string, expired?: () => void): Api {
+  return async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    if (options.key) headers['Idempotency-Key'] = options.key;
+    if (options.body) headers['Content-Type'] = 'application/json';
+    const client = process.env.EXPO_PUBLIC_CLIENT_ID;
+    if (client) headers['X-Client-Id'] = client;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(apiBase + path, {
+        method: options.logout ? 'DELETE' : options.body ? 'POST' : 'GET',
+        headers, body: options.body ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal,
+      });
+      if (res.status === 401 && token) expired?.();
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        const fallback = res.status === 401 ? 'Thông tin đăng nhập không hợp lệ.'
+          : res.status === 409 ? 'Lịch đã thay đổi. Vui lòng tải lại.' : 'Yêu cầu thất bại (' + res.status + ').';
+        throw new ApiError(typeof json?.error?.message === 'string' ? json.error.message : fallback, res.status);
+      }
+      if (json?.data == null) throw new ApiError('Phản hồi không hợp lệ.', 502);
+      return json.data as T;
+    } finally { clearTimeout(timer); }
+  };
 }
 
-const demoMode = true;
+const publicApi = makeApi();
+export default function Index() {
+  const [session, setSession] = useState<PatientSession>();
+  const [notice, setNotice] = useState('');
+  const expire = useCallback(() => {
+    setSession(undefined);
+    setNotice('Phiên đã hết hạn. Vui lòng đăng nhập lại.');
+  }, []);
+  const api = useCallback<Api>((path, opts) => makeApi(session?.accessToken, () => {
+    setSession(current => current === session ? undefined : current);
+    setNotice('Phiên không còn hợp lệ. Vui lòng đăng nhập lại.');
+  })(path, opts), [session]);
+  useEffect(() => {
+    if (!session?.expiresAt) return;
+    const deadline = Date.parse(session.expiresAt);
+    const check = () => { if (Date.now() >= deadline) expire(); };
+    check();
+    const timer = setInterval(check, 15000);
+    const listener = AppState.addEventListener('change', check);
+    return () => { clearInterval(timer); listener.remove(); };
+  }, [session, expire]);
+  if (!session) return <Login notice={notice} onSuccess={data => { setNotice(''); setSession(data); }} />;
+  return <HomeScreen patient={session.displayName || session.profileId} api={api} logout={async () => {
+    try { await api('/sessions/current', { logout: true }); }
+    catch { setNotice('Đã thoát trên thiết bị. Không thể xác nhận đăng xuất trên máy chủ.'); }
+    setSession(undefined);
+  }} />;
+}
 
-function Login({ onSuccess, onDemo }: {
-  onSuccess: (session: PatientSession) => void;
-  onDemo: (name: string) => void;
-}) {
+function Login({ onSuccess, notice }: { onSuccess: (session: PatientSession) => void; notice: string }) {
   const { top, bottom } = useSafeAreaInsets();
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState('');
+  const [patients, setPatients] = useState<{ id: string; displayName: string }[]>([]);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    setMode('');
+    setError('');
+    setAccount('');
+    setPassword('');
+    async function load() {
+      const config = await publicApi<{ mode: string }>('/patient-login');
+      if (!alive) return;
+      if (config.mode === 'DEMO') {
+        const items = await publicApi<typeof patients>('/demo/patients');
+        if (alive) setPatients(items);
+      }
+      if (alive) setMode(config.mode);
+    }
+    load().catch(e => { if (alive) setError(messageOf(e)); });
+    return () => { alive = false; };
+  }, [retry]);
 
   async function submit() {
-    if (busy) return;
-    const username = account.trim();
-    if (demoMode) return onDemo(username || 'Trần Trung Hiếu');
-    if (!username || !password) {
-      setError('Vui lòng nhập tài khoản và mật khẩu.');
+    if (busy || !mode) return;
+    const patientLogin = account.trim();
+    if (!patientLogin || (mode !== 'DEMO' && !password)) {
+      setError(mode === 'DEMO' ? 'Chọn bệnh nhân mẫu.' : 'Vui lòng nhập tài khoản và mật khẩu.');
       return;
     }
     setBusy(true);
     setError('');
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      const response = await fetch(apiBase + '/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        setError(response.status === 401 ? 'Tài khoản hoặc mật khẩu không đúng.'
-          : 'Không thể đăng nhập. Vui lòng thử lại (' + response.status + ').');
+      const body = mode === 'DEMO' ? { patientId: patientLogin } : { patientLogin, password };
+      const data = await publicApi<PatientSession>('/sessions', { body });
+      if (!data.accessToken || !data.profileId || data.role !== 'PATIENT') {
+        setError('Cần tài khoản bệnh nhân hợp lệ.');
         return;
       }
-      const result = await response.json().catch(() => null);
-      const data = result?.data;
-      if (!data?.accessToken || !data.profileId) {
-        setError('Máy chủ chưa trả về phiên đăng nhập hợp lệ.');
-        return;
-      }
-      if (data.role !== 'PATIENT') {
-        setError('Vui lòng dùng tài khoản bệnh nhân.');
-        return;
-      }
-      onSuccess({ username, accessToken: data.accessToken, profileId: data.profileId, expiresAt: data.expiresAt });
-    } catch {
-      setError(controller.signal.aborted ? 'Máy chủ phản hồi quá chậm. Hãy thử lại.'
-        : 'Không thể kết nối máy chủ ADEMAX. Hãy kiểm tra mạng nội bộ.');
-    } finally {
-      clearTimeout(timeout);
-      setBusy(false);
-    }
+      onSuccess(data);
+    } catch (e) { setError(messageOf(e)); }
+    finally { setBusy(false); }
   }
 
   return (
@@ -110,6 +168,13 @@ function Login({ onSuccess, onDemo }: {
       </View>
       <View style={login.panel}>
         <Text style={login.title}>Đăng nhập</Text>
+        {!!notice && <Text style={s.hint}>{notice}</Text>}
+        {!mode ? <Text style={b.copy}>{error ? 'Không tải được cấu hình.' : 'Đang kết nối…'}</Text> :
+          mode === 'DEMO' ? <>
+            <Text style={login.label}>Chọn bệnh nhân mẫu</Text>
+            {patients.map(person => <TouchableOpacity key={person.id} style={[b.button, { marginTop: 10 }, account === person.id && b.chosen]}
+              onPress={() => setAccount(person.id)}><Text style={account === person.id ? b.white : b.action}>{person.displayName}</Text></TouchableOpacity>)}
+          </> : <>
         <Text style={login.label}>Tài khoản</Text>
         <TextInput accessibilityLabel="Tài khoản" style={login.input} placeholder="Nhập tài khoản"
           placeholderTextColor="#807976" autoCapitalize="none" autoCorrect={false} autoComplete="username"
@@ -117,13 +182,15 @@ function Login({ onSuccess, onDemo }: {
         <Text style={login.label}>Mật khẩu</Text>
         <TextInput accessibilityLabel="Mật khẩu" style={login.input} placeholder="Nhập mật khẩu"
           placeholderTextColor="#807976" secureTextEntry autoComplete="current-password" autoCapitalize="none"
-          autoCorrect={false} maxLength={256} editable={!busy} value={password} onChangeText={setPassword}
+          autoCorrect={false} maxLength={128} editable={!busy} value={password} onChangeText={setPassword}
           returnKeyType="go" onSubmitEditing={submit} />
+          </>}
         {!!error && <Text accessibilityRole="alert" style={login.error}>{error}</Text>}
-        <TouchableOpacity accessibilityRole="button" disabled={busy} onPress={submit}
+        {!!mode && <TouchableOpacity accessibilityRole="button" disabled={busy} onPress={submit}
           style={[login.submit, busy && { opacity: 0.65 }]}>
           <Text style={s.brand}>{busy ? 'Đang đăng nhập…' : 'Đăng nhập'}</Text>
-        </TouchableOpacity>
+        </TouchableOpacity>}
+        {!!error && <Action title="Tải lại" onPress={() => setRetry(n => n + 1)} />}
       </View>
     </ScrollView>
   );
@@ -143,7 +210,228 @@ const login = StyleSheet.create({
   submit: { marginTop: 22, minHeight: 52, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: orange },
 });
 
-function HomeScreen({ patient }: { patient: string }) {
+function Action({ title, onPress, disabled = false }: { title: string; onPress: () => void; disabled?: boolean }) {
+  return <TouchableOpacity accessibilityRole="button" disabled={disabled} onPress={onPress}
+    style={[b.button, { marginTop: 10, paddingHorizontal: 8, backgroundColor: 'white', opacity: disabled ? 0.5 : 1 }]}>
+    <Text style={[b.action, b.center]}>{title}</Text>
+  </TouchableOpacity>;
+}
+
+const statusNames: Record<string, string> = {
+  PENDING_PAYMENT: 'Đã đặt lịch · Chờ thanh toán', CONFIRMED: 'Đã xác nhận',
+  CANCELLED: 'Đã hủy', EXPIRED: 'Hết hạn', IN_PROGRESS: 'Đang khám', COMPLETED: 'Đã khám',
+  NO_SHOW: 'Vắng mặt',
+};
+function AppointmentCard({ api, initial }: { api: Api; initial: Appointment }) {
+  const [item, update] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [room, setRoom] = useState('');
+  const [result, setResult] = useState<Result>();
+  const [confirm, setConfirm] = useState<'cancel' | 'pay'>();
+  const keys = useRef(new Map<string,string>());
+  const lock = useRef(false);
+  const path = '/appointments/' + encode(item.id);
+  const pending = item.status === 'PENDING_PAYMENT';
+  async function run(action: 'pay' | 'cancel' | 'refresh' | 'meeting' | 'result') {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError('');
+    setConfirm(undefined);
+    setRoom('');
+    try {
+      if (action === 'meeting') {
+        const info = await api<{ joinUrl: string }>(path + '/meeting');
+        if (!/^(https?:\/\/|sips?:)/i.test(info.joinUrl)) throw new ApiError('Chưa có liên kết phòng khám được hỗ trợ.', 422);
+        setRoom(info.joinUrl);
+      } else if (action === 'result') {
+        setResult(await api<Result>(path + '/result'));
+      } else if (action === 'refresh') {
+        update(await api<Appointment>(path));
+      } else {
+        const operation = action + ':' + item.version;
+        const key = keys.current.get(operation) || uuid.v4();
+        keys.current.set(operation, key);
+        if (action === 'cancel') {
+          update(await api<Appointment>(path + '/cancel', { key, body: { version: item.version } }));
+        } else {
+          const payment = await api<{ appointment: Appointment }>(path + '/payments', { key, body: { outcome: 'SUCCESS' } });
+          update(payment.appointment);
+        }
+      }
+    } catch (e) { setError(messageOf(e)); }
+    finally { lock.current = false; setBusy(false); }
+  }
+  return (
+    <View style={[s.card, { padding: 16, gap: 5 }]}>
+      {item.status === 'CONFIRMED' && <View style={done.check}><Icon id={58826} size={50} color="white" /></View>}
+      <Text style={[s.title, b.active, item.status === 'CONFIRMED' && done.title]}>
+        {item.status === 'CONFIRMED' ? 'Đặt lịch thành công' : statusNames[item.status] || item.status}
+      </Text>
+      <Text selectable style={s.hint}>Mã lịch hẹn · {item.id}</Text>
+      <Text style={s.title}>{item.serviceName}</Text>
+      <Text style={b.copy}>{item.patientName} · {item.doctorName}</Text>
+      <Text style={[c.value, { flex: 0 }]}>{bookingDays(new Date(item.startsAt))[0].full} · {slotLabel(item)}</Text>
+      <Text style={b.copy}>Phí khám: {money(item.amountVnd)}</Text>
+      {pending && !!item.holdUntil && <Text style={b.action}>Hạn thanh toán: {localTime(item.holdUntil)} ngày {bookingDays(new Date(item.holdUntil))[0].full}</Text>}
+      {!!error && <Text style={login.error}>{error}</Text>}
+      {busy ? <Text style={b.copy}>Đang cập nhật…</Text> : confirm ? (
+        <View style={c.notice}>
+          <Text style={c.note}>{confirm === 'pay' ? 'Mô phỏng thanh toán thành công trên máy chủ? Không chuyển tiền thật.' : 'Bạn muốn hủy lịch hẹn này?'}</Text>
+          <Action title={confirm === 'pay' ? 'Xác nhận mô phỏng' : 'Xác nhận hủy lịch'} onPress={() => run(confirm)} />
+          <Action title="Quay lại" onPress={() => setConfirm(undefined)} />
+        </View>
+      ) : <>
+        {pending && <Action title="Thanh toán mô phỏng" onPress={() => setConfirm('pay')} />}
+        {(pending || item.status === 'CONFIRMED') && <Action title="Hủy lịch" onPress={() => setConfirm('cancel')} />}
+        {item.meetingReady && ['CONFIRMED','IN_PROGRESS'].includes(item.status) && <Action title="Lấy liên kết phòng khám" onPress={() => run('meeting')} />}
+        {!!room && <RoomLink roomUrl={room} />}
+        {item.status === 'COMPLETED' && <Action title="Xem kết quả" onPress={() => run('result')} />}
+        {result && <View style={done.code}>
+          <Text selectable style={b.copy}>{result.summary}</Text>
+          {result.orders.map(order => <Text key={order.id} style={b.action}>{order.name} · {order.id}</Text>)}
+        </View>}
+        <Action title="Cập nhật trạng thái" onPress={() => run('refresh')} />
+      </>}
+    </View>
+  );
+}
+
+function PatientPanel({ title, api, close, patient, logout }: {
+  title: string; api: Api; close: () => void; patient: string; logout: () => void;
+}) {
+  const { top, bottom } = useSafeAreaInsets();
+  const [items, setItems] = useState<Appointment[]>([]);
+  const [revision, refresh] = useState(0);
+  const [status, setStatus] = useState('Đang tải…');
+  const list = title === 'Lịch khám' || title === 'Kết quả';
+  useEffect(() => {
+    const listener = BackHandler.addEventListener('hardwareBackPress', () => { close(); return true; });
+    return () => listener.remove();
+  }, [close]);
+  useEffect(() => {
+    if (!list) return;
+    let alive = true;
+    setStatus('Đang tải…');
+    setItems([]);
+    api<Appointment[]>('/appointments').then(rows => {
+      if (!alive) return;
+      const filtered = rows.filter(row => title !== 'Kết quả' || row.status === 'COMPLETED');
+      setItems(filtered.sort((a,b) => Date.parse(b.startsAt) - Date.parse(a.startsAt)));
+      setStatus(filtered.length ? '' : 'Chưa có ' + title.toLowerCase() + '.');
+    }).catch(e => { if (alive) setStatus(messageOf(e)); });
+    return () => { alive = false; };
+  }, [api, list, title, revision]);
+  return <View style={[b.page, { paddingTop: top }]}>
+    <ScrollView contentContainerStyle={b.main}>
+      <Text style={[b.heading, { marginBottom: 16 }]}>{title}</Text>
+      {list ? <>
+        {!!status && <Text style={b.copy}>{status}</Text>}
+        {items.map(row => <AppointmentCard api={api} initial={row} key={row.id + ':' + revision} />)}
+        <Action title="Tải lại danh sách" onPress={() => refresh(n => n + 1)} />
+      </> : title === 'Tài khoản' ? <>
+        <Text style={s.title}>{patient}</Text>
+        <Action title="Đăng xuất" onPress={logout} />
+      </> : <Text style={b.copy}>Chọn Đặt lịch khám bệnh, chọn dịch vụ và bác sĩ, sau đó chọn giờ trống. Sau khi đặt lịch, mở Lịch khám để kiểm tra thanh toán và lấy liên kết phòng khám. Kết quả được hiển thị khi bác sĩ hoàn thành buổi khám.</Text>}
+    </ScrollView>
+    <View style={[b.footer, { paddingBottom: bottom + 16 }]}><Action title="Về trang chủ" onPress={close} /></View>
+  </View>;
+}
+
+function nextVisit(rows: Appointment[], now: number) {
+  return rows.filter(row =>
+    row.status === 'IN_PROGRESS' ||
+    (Date.parse(row.endsAt) > now && (row.status === 'CONFIRMED' ||
+      (row.status === 'PENDING_PAYMENT' && (!row.holdUntil || Date.parse(row.holdUntil) > now))))
+  ).sort((a, b) => Number(b.status === 'IN_PROGRESS') - Number(a.status === 'IN_PROGRESS')
+    || Date.parse(a.startsAt) - Date.parse(b.startsAt))[0];
+}
+
+function homeVisits(rows: Appointment[], recentId: string | undefined, now: number) {
+  const nearest = nextVisit(rows, now);
+  const recent = nextVisit(rows.filter(row => row.id === recentId), now);
+  if (!nearest) return [];
+  return recent && recent.id !== nearest.id ? [recent, nearest] : [nearest];
+}
+
+function RemoteVisit({ api, rows, recentId, onSync }: {
+  api: Api; rows: Appointment[]; recentId?: string; onSync: (rows: Appointment[]) => void;
+}) {
+  const [now, setNow] = useState(Date.now);
+  const [error, setError] = useState(false);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let active = true;
+    let loading = false;
+    async function load() {
+      setNow(Date.now());
+      if (loading) return;
+      loading = true;
+      try {
+        const list = await api<Appointment[]>('/appointments');
+        if (!active) return;
+        if (!Array.isArray(list)) throw new Error('Invalid appointments');
+        if (recentId && !list.some(row => row.id === recentId)) {
+          try {
+            const detail = await api<Appointment>('/appointments/' + encode(recentId));
+            if (detail.id === recentId) list.push(detail);
+          } catch (e) {
+            if (!(e instanceof ApiError && e.status === 404)) throw e;
+          }
+        }
+        if (!active) return;
+        onSync(list);
+        setError(false);
+        setNow(Date.now());
+      } catch {
+        if (active) setError(true);
+      } finally { loading = false; }
+    }
+    void load();
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'active') void load();
+    });
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'active') void load();
+    }, 60000);
+    return () => { active = false; listener.remove(); clearInterval(timer); };
+  }, [api, recentId, onSync, retry]);
+
+  const visits = homeVisits(rows, recentId, now);
+  if (!visits.length && !error) return null;
+  return <View style={[s.card, { padding: 16 }]}>
+    <Text style={s.title}>Lịch khám từ xa</Text>
+    {visits.map((visit, index) => (
+      <View key={visit.id} style={index ? { borderTopWidth: 1, borderColor: '#eee', marginTop: 12 } : undefined}>
+        <View style={[s.row, { gap: 8, marginTop: 12 }]}>
+          <Icon id={59670} size={20} />
+          <Text style={c.value}>{bookingDays(new Date(visit.startsAt))[0].full} · {slotLabel(visit)}</Text>
+        </View>
+        <Text style={[s.hint, { marginTop: 6 }]}>{visit.serviceName} · {visit.doctorName}</Text>
+        <ReceiptRoom key={visit.status + ':' + visit.meetingReady} api={api} appointment={visit} />
+        <Text style={s.hint}>{statusNames[visit.status] || visit.status}</Text>
+      </View>
+    ))}
+    {error && <Action title="Chưa đồng bộ được lịch · Thử lại" onPress={() => setRetry(n => n + 1)} />}
+  </View>;
+}
+
+function HomeScreen({ patient, api, logout }: { patient: string; api: Api; logout: () => Promise<void> }) {
+  const [panel, setPanel] = useState('');
+  const [appointments, setAppointments] = useState<Appointment[]>([]);
+  const [recentId, setRecentId] = useState<string>();
+  function rememberBooking(saved: Appointment) {
+    setRecentId(saved.id);
+    setAppointments(rows => [saved, ...rows.filter(row => row.id !== saved.id)]);
+  }
+  const [leaving, setLeaving] = useState(false);
+  const navigate = (id: number) => {
+    if (id === 59670) setOpen(true);
+    else if (id === 59485 || id === 59979) setPanel('Kết quả');
+    else if (id === 59391) setPanel('Tài khoản');
+    else if (id === 58834 || id === 57670) setPanel('Hướng dẫn');
+  };
   const [step, setStep] = useState<0 | 1 | 2 | 3 | 4>(0);
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<number>();
@@ -162,9 +450,10 @@ function HomeScreen({ patient }: { patient: string }) {
     });
     return () => back.remove();
   }, [open, step]);
-
+  if (panel) return <PatientPanel api={api} title={panel} patient={patient} close={() => setPanel('')}
+    logout={() => { if (!leaving) { setLeaving(true); void logout(); } }} />;
   if (step) {
-    return <Booking patient={patient} step={step} back={() => setStep(step === 4 ? 3 : step === 3 ? 2 : step === 2 ? 1 : 0)}
+    return <Booking onSaved={rememberBooking} onTimeout={() => setStep(2)} api={api} patient={patient} step={step} back={() => setStep(step === 4 ? 3 : step === 3 ? 2 : step === 2 ? 1 : 0)}
       exit={() => { setStep(0); close(); }} next={() => setStep(step === 1 ? 2 : step === 2 ? 3 : 4)} />;
   }
 
@@ -187,38 +476,28 @@ function HomeScreen({ patient }: { patient: string }) {
               <Text numberOfLines={1} adjustsFontSizeToFit style={s.hello}>XIN CHÀO: {patient.toUpperCase()}</Text>
             </View>
             <View style={[s.row, { gap: small ? 10 : 22 }]}>
-              {[59574, 59381, 61958].map(id => <Icon key={id} id={id} color="white" />)}
+              <TouchableOpacity accessibilityLabel="Lịch khám" onPress={() => setPanel('Lịch khám')}><Icon id={59670} color="white" /></TouchableOpacity>
+              <TouchableOpacity accessibilityLabel="Tài khoản" onPress={() => setPanel('Tài khoản')}><Icon id={59391} color="white" /></TouchableOpacity>
             </View>
           </View>
 
           <View style={[s.card, { paddingHorizontal: 8 }]}>
             <View style={s.grid}>
               {services.map(([id, label]) => (
-                <TouchableOpacity key={id} style={s.tile} disabled={id !== 59670}
-                  accessibilityLabel={label.replace('\n', ' ')} accessibilityRole="button"
-                  onPress={() => setOpen(true)}>
+                <TouchableOpacity key={id} style={[s.tile, (id === 61958 || id === 63628) && { opacity: 0.42 }]}
+                  disabled={id === 61958 || id === 63628} accessibilityRole="button"
+                  onPress={() => navigate(id)}>
                   <View style={s.circle}><Icon id={id} /></View>
                   <Text style={[s.label, small && { fontSize: 12 }]}>{label}</Text>
                 </TouchableOpacity>
               ))}
             </View>
-            <View style={[s.row, s.more]}>
-              <Text style={s.moreText}>Xem thêm 14 chức năng</Text>
-              <Icon id={58131} size={21} />
-            </View>
+            <TouchableOpacity style={[s.row, s.more]} onPress={() => setPanel('Lịch khám')}>
+              <Text style={s.moreText}>Xem lịch đã đặt</Text><Icon id={58828} />
+            </TouchableOpacity>
           </View>
 
-          <View style={[s.card, { padding: 16 }]}>
-            <Text style={s.title}>Gia đình của tôi</Text>
-            <Text style={s.body}>Thêm bố mẹ, con cái để đặt lịch, xem kết quả khám thay người thân</Text>
-            <View style={[s.row, { gap: 8 }]}>
-              <View style={[s.row, s.add]}>
-                <Icon id={59390} size={19} color="white" />
-                <Text style={s.brand}>Thêm người thân</Text>
-              </View>
-              <View style={s.help}><Icon id={59645} size={18} /></View>
-            </View>
-          </View>
+          <RemoteVisit api={api} rows={appointments} recentId={recentId} onSync={setAppointments} />
 
           <View style={s.bannerRow}>
             {[-1, 0, 1].map(i => (
@@ -243,7 +522,7 @@ function HomeScreen({ patient }: { patient: string }) {
           {tabs.map(([id, label]) => {
             const active = id === 59530;
             return (
-              <View key={id} style={[s.flex, s.tile]}>
+              <TouchableOpacity key={id} style={[s.flex, s.tile]} onPress={() => id === 59670 ? setPanel('Lịch khám') : navigate(id)}>
                 <View style={[s.tabIcon, active && { backgroundColor: orange }]}>
                   <Icon id={id} color={active ? 'white' : gray} />
                 </View>
@@ -251,7 +530,7 @@ function HomeScreen({ patient }: { patient: string }) {
                   style={[s.label, { color: active ? orange : gray, fontSize: small ? 11 : 13 }]}>
                   {label}
                 </Text>
-              </View>
+              </TouchableOpacity>
             );
           })}
         </View>
@@ -270,7 +549,7 @@ function HomeScreen({ patient }: { patient: string }) {
                 Chọn đúng diện để bệnh viện chuẩn bị đúng thủ tục cho bạn.
               </Text>
               {options.map(([id, title, description]) => (
-                <TouchableOpacity key={id} accessibilityRole="radio"
+                <TouchableOpacity key={id} accessibilityRole="radio" disabled={id !== 59670}
                   accessibilityState={{ checked: selected === id }}
                   onPress={() => {
                     setSelected(id);
@@ -280,7 +559,7 @@ function HomeScreen({ patient }: { patient: string }) {
                   <View style={s.badge}><Icon id={id} /></View>
                   <View style={s.flex}>
                     <Text style={[s.question, { fontSize: small ? 15 : 16 }]}>{title}</Text>
-                    <Text style={[s.hint, { marginTop: 4 }]}>{description}</Text>
+                    <Text style={[s.hint, { marginTop: 4 }]}>{id === 59670 ? 'Chọn dịch vụ, bác sĩ và giờ trống.' : 'Chưa hỗ trợ trên hệ thống này.'}</Text>
                   </View>
                   <Icon id={58828} color={selected === id ? orange : '#aaa'} />
                 </TouchableOpacity>
@@ -297,11 +576,7 @@ const demoQr = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAK4AAACuCAYAAACvDD
 const stages = ['Thành viên', 'Phương thức', 'Lịch khám', 'Xác nhận'];
 
 
-const facilities = [
-  { name: 'ADEMAX 1', address: 'Địa chỉ 1' },
-  { name: 'ADEMAX 2', address: 'Địa chỉ 2' },
-  { name: 'Phòng khám từ xa', address: '' },
-];
+const facilities = [{ name: 'Phòng khám từ xa', address: '' }];
 const methods = [
   { icon: 61705, name: 'Theo chuyên khoa', subject: 'chuyên khoa', detail: 'Tìm bác sĩ theo chuyên khoa' },
   { icon: 61702, name: 'Theo bác sĩ', subject: 'bác sĩ', detail: 'Chọn bác sĩ mong muốn' },
@@ -309,32 +584,54 @@ const methods = [
 ];
 
 type Method = typeof methods[number];
-type Choice = { name: string; detail: string; degree: string };
+type Choice = { name: string; detail: string; degree: string; doctor: Doctor; service: Service };
+const money = (value: number) => value.toLocaleString('vi-VN') + ' VNĐ';
+const encode = encodeURIComponent;
 
 function normalizeSearch(value: string) {
   return value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').trim();
 }
 
-function makeChoices(subject: string): Choice[] {
-  return Array.from({ length: 20 }, (_, index) => {
-    const n = index + 1;
-    return {
-      name: subject[0].toUpperCase() + subject.slice(1) + ' ' + n,
-      detail: (subject === 'chuyên khoa' ? 'Mô tả ' : 'Chuyên khoa ') + n,
-      degree: subject === 'bác sĩ' ? ['PGS. TS. BS', 'Ths. BS', 'Ths. BS', 'Ths. BS', 'BS'][index % 5] : '',
-    };
-  });
+async function loadChoices(api: Api, method: Method, active: () => boolean) {
+  const catalog = await api<Service[]>('/services?kind=VISIT');
+  const services = catalog.filter(item => item.active && (method.subject !== 'phòng khám' || item.roomId));
+  const choices: Choice[] = [];
+  for (let i = 0; i < services.length && active(); i += 4) {
+    const groups = await Promise.all(services.slice(i, i + 4).map(async service => {
+      const doctors = await api<Doctor[]>('/doctors?serviceId=' + encode(service.id));
+      return doctors.map(doctor => ({
+        doctor, service,
+        name: method.subject === 'bác sĩ' ? doctor.displayName : method.subject === 'phòng khám'
+          ? 'Phòng ' + service.roomId : service.departmentName,
+        degree: method.subject === 'bác sĩ' ? service.departmentName : doctor.displayName,
+        detail: service.name + ' · ' + money(service.priceVnd),
+      }));
+    }));
+    choices.push(...groups.flat());
+  }
+  return choices;
 }
 
-function MethodSheet({ item, selected, close, choose }: {
-  item: Method; selected?: Choice; close: () => void; choose: (choice: Choice) => void;
+function MethodSheet({ api, item, selected, close, choose }: {
+  api: Api; item: Method; selected?: Choice; close: () => void; choose: (choice: Choice) => void;
 }) {
   const { bottom } = useSafeAreaInsets();
   const [query, setQuery] = useState('');
   const [revision, setRevision] = useState(0);
   const specialty = item.subject === 'chuyên khoa';
   const term = normalizeSearch(query);
-  const results = makeChoices(item.subject).filter(row =>
+  const [rows, setRows] = useState<Choice[]>([]);
+  const [status, setStatus] = useState('Đang tải…');
+  useEffect(() => {
+    let active = true;
+    setStatus('Đang tải…');
+    setRows([]);
+    loadChoices(api, item, () => active).then(list => {
+      if (active) { setRows(list); setStatus(''); }
+    }).catch(e => { if (active) setStatus(messageOf(e)); });
+    return () => { active = false; };
+  }, [item, api, revision]);
+  const results = rows.filter(row =>
     normalizeSearch([row.name, row.degree, row.detail].join(' ')).includes(term));
 
   useEffect(() => {
@@ -376,14 +673,16 @@ function MethodSheet({ item, selected, close, choose }: {
         </View>
         <ScrollView key={revision + ':' + term} keyboardShouldPersistTaps="handled"
           automaticallyAdjustKeyboardInsets contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: bottom + 16 }}>
-          {results.length === 0 && <Text style={[b.copy, b.center]}>Không tìm thấy {item.subject} phù hợp.</Text>}
+          {!!status && <Text style={b.copy}>{status}</Text>}
+          {!!status && status !== 'Đang tải…' && <Action title="Thử lại" onPress={() => setRevision(n => n + 1)} />}
+          {!status && !results.length && <Text style={b.copy}>Không tìm thấy {item.subject} phù hợp.</Text>}
           {results.map(row => {
-            const active = selected?.name === row.name;
+            const active = selected?.doctor.id === row.doctor.id && selected.service.id === row.service.id;
             return (
-              <TouchableOpacity key={row.name} accessibilityRole="radio" accessibilityState={{ checked: active }}
+              <TouchableOpacity key={JSON.stringify([row.service.id, row.doctor.id])} accessibilityRole="radio" accessibilityState={{ checked: active }}
                 style={[s.row, b.result, active && { backgroundColor: '#FFF6EF' }]} onPress={() => choose(row)}>
                 {!specialty && <View style={s.circle}>
-                  {row.degree ? <Icon id={59391} /> : <View style={b.door}><View style={b.knob} /></View>}
+                  {item.icon ? <Icon id={item.icon} /> : <View style={b.door}><View style={b.knob} /></View>}
                 </View>}
                 <View style={s.flex}>
                   <Text style={[s.question, { marginBottom: 6 }]}>{row.name}</Text>
@@ -402,49 +701,45 @@ function MethodSheet({ item, selected, close, choose }: {
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
-function bookingDays(today: Date) {
-  return Array.from({ length: 4 }, (_, i) => {
+// Server timestamps are UTC. Display and query dates in Vietnam time.
+function vietnamDate(ms: number) {
+  const d = new Date(ms + 7 * 3600000);
+  return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+function bookingDays(now: Date) {
+  const today = vietnamDate(now.getTime());
+  return Array.from({ length: 14 }, (_, i) => {
     const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() + i);
     return {
-      label: ['Hôm nay', 'Ngày mai'][i] ?? ['CN','T2','T3','T4','T5','T6','T7'][d.getDay()],
+      label: ['Hôm nay','Ngày mai'][i] ?? ['CN','T2','T3','T4','T5','T6','T7'][d.getDay()],
       short: d.getDate() + '/' + (d.getMonth() + 1),
       full: [pad(d.getDate()), pad(d.getMonth() + 1), d.getFullYear()].join('/'),
     };
   });
 }
-
-const slotMinutes = 15;
-const demoBookedStarts = new Set(['08:30', '10:15', '14:15', '16:00']);
-
-function formatMinutes(minutes: number) {
-  return pad(Math.floor(minutes / 60)) + ':' + pad(minutes % 60);
+function localTime(iso: string) {
+  return new Date(Date.parse(iso) + 7 * 3600000).toISOString().slice(11,16);
+}
+function slotLabel(slot: { startsAt: string; endsAt: string }) {
+  return localTime(slot.startsAt) + ' - ' + localTime(slot.endsAt);
+}
+function availableSessions(slots: Slot[], date: string, now: Date) {
+  const times = slots.filter(slot => slot.id && Date.parse(slot.startsAt) > now.getTime()
+    && Date.parse(slot.endsAt) > Date.parse(slot.startsAt)
+    && bookingDays(new Date(slot.startsAt))[0].full === date)
+    .sort((a,b) => Date.parse(a.startsAt) - Date.parse(b.startsAt))
+    .map(slot => ({ ...slot, label: slotLabel(slot), from: localTime(slot.startsAt) }));
+  return [
+    { label: 'Buổi sáng', times: times.filter(t => t.from < '12:00') },
+    { label: 'Buổi chiều', times: times.filter(t => t.from >= '12:00' && t.from < '18:00') },
+    { label: 'Buổi tối', times: times.filter(t => t.from >= '18:00') },
+  ].filter(group => group.times.length);
+}
+function fetchSlots(api: Api, choice: Choice, date: string) {
+  return api<Slot[]>('/slots?doctorId=' + encode(choice.doctor.id) + '&serviceId=' + encode(choice.service.id)
+    + '&date=' + date.split('/').reverse().join('-'));
 }
 
-function slots(start: number, end: number) {
-  return Array.from({ length: Math.floor((end - start) / slotMinutes) }, (_, i) => {
-    const minutes = start + i * slotMinutes;
-    const from = formatMinutes(minutes);
-    const to = formatMinutes(minutes + slotMinutes);
-    return { from, to, label: from + ' - ' + to, booked: demoBookedStarts.has(from) };
-  });
-}
-
-const sessions = [
-  { label: '☀  🌅 Buổi sáng', times: slots(6 * 60 + 15, 12 * 60) },
-  { label: '☀  🌤 Buổi chiều', times: slots(13 * 60 + 30, 17 * 60) },
-];
-
-function visibleSessions(date: string, now: Date) {
-  const [day, month, year] = date.split('/').map(Number);
-  const selected = new Date(year, month - 1, day).getTime();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  if (selected < today) return [];
-  if (selected > today) return sessions;
-  const current = formatMinutes(now.getHours() * 60 + now.getMinutes());
-  return sessions.map(session => ({
-    ...session, times: session.times.filter(slot => slot.from >= current),
-  })).filter(session => session.times.length > 0);
-}
 
 function ClockIcon({ color = 'white', size = 20 }) {
   return (
@@ -456,9 +751,33 @@ function ClockIcon({ color = 'white', size = 20 }) {
   );
 }
 
-function TimeSheet({ date, facility, choice, time, close, select, available }: {
-  available: typeof sessions;
-  date: string; facility: string; choice: Choice; time?: string; close: () => void; select: (value: string) => void;
+function RefreshHours({ loading, refresh }: { loading: boolean; refresh: () => void }) {
+  const [angle, setAngle] = useState(0);
+  useEffect(() => {
+    if (!loading) return;
+    const timer = setInterval(() => setAngle(value => (value + 15) % 360), 35);
+    return () => clearInterval(timer);
+  }, [loading]);
+
+  return (
+    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Load lại giờ"
+      accessibilityState={{ busy: loading, disabled: loading }} disabled={loading}
+      onPress={refresh} style={{ alignItems: 'center', paddingVertical: 4, gap: 2 }}>
+      <View style={{ width: 34, height: 34, alignItems: 'center', justifyContent: 'center' }}>
+        <View style={[StyleSheet.absoluteFill, { transform: [{ rotate: (loading ? angle : 0) + 'deg' }] }]}>
+          <Icon id={58837} size={34} />
+        </View>
+        <ClockIcon size={14} color={orange} />
+      </View>
+      <Text style={{ fontSize: 12, color: '#B83B10', fontWeight: '600' }}>Load lại giờ</Text>
+    </TouchableOpacity>
+  );
+}
+
+function TimeSheet({ date, facility, choice, time, close, select, available, loading, problem, refresh }: {
+  loading: boolean; problem: string; refresh: () => void;
+  available: ReturnType<typeof availableSessions>;
+  date: string; facility: string; choice: Choice; time?: string; close: () => void; select: (slot: Slot) => void;
 }) {
   const { bottom } = useSafeAreaInsets();
   useEffect(() => {
@@ -483,6 +802,9 @@ function TimeSheet({ date, facility, choice, time, close, select, available }: {
             <Text style={{ fontSize: 28, color: 'white' }}>×</Text>
           </TouchableOpacity>
         </View>
+        <View style={{ paddingHorizontal: 16 }}>
+          {!!problem && <Text accessibilityRole="alert" style={login.error}>{problem}</Text>}
+        </View>
         <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: bottom + 24 }}>
           <View style={[s.row, b.location]}>
             <Icon id={57544} size={20} /><Text style={[s.title, b.active, s.flex]}>{facility}</Text>
@@ -493,22 +815,25 @@ function TimeSheet({ date, facility, choice, time, close, select, available }: {
               <Text style={{ color: orange, fontWeight: '400' }}>  •  {choice.detail}</Text>
             </Text>
           </View>
-          {!available.length && (
+          <View style={[s.row, { justifyContent: 'space-between', marginVertical: 8 }]}>
+            <Text style={{ color: '#ad5012', fontWeight: '600' }}>{available[0]?.label ?? 'Giờ khám'}</Text>
+            <RefreshHours loading={loading} refresh={refresh} />
+          </View>
+          {!loading && !problem && !available.length && (
             <Text style={[b.copy, b.center, { marginVertical: 28 }]}>
-              Đã hết giờ khám hôm nay. Vui lòng chọn ngày khác.
+              Không còn giờ trống. Vui lòng chọn ngày khác.
             </Text>
           )}
-          {available.map(session => (
+          {available.map((session, index) => (
             <View key={session.label}>
-              <Text style={{ color: '#ad5012', marginTop: 16, marginBottom: 10, fontWeight: '600' }}>{session.label}</Text>
+              {index > 0 && <Text style={{ color: '#ad5012', marginTop: 16, marginBottom: 10, fontWeight: '600' }}>{session.label}</Text>}
               <View style={[s.row, { flexWrap: 'wrap', columnGap: '2.6%', rowGap: 8 }]}>
                 {session.times.map(slot => {
-                  const selected = !slot.booked && time === slot.label;
+                  const selected = time === slot.label;
                   return (
-                    <TouchableOpacity key={slot.from} accessibilityRole="button"
-                      disabled={slot.booked} accessibilityState={{ disabled: slot.booked, selected }}
-                      onPress={() => select(slot.label)}
-                      style={[b.slot, selected && b.chosen, slot.booked && b.bookedSlot]}>
+                    <TouchableOpacity key={slot.id} accessibilityRole="button"
+                      accessibilityState={{ selected }} onPress={() => select(slot)}
+                      style={[b.slot, selected && b.chosen]}>
                       <View style={[s.row, { gap: 5 }]}>
                         <ClockIcon size={13} color={selected ? 'white' : gray} />
                         <Text numberOfLines={1} adjustsFontSizeToFit
@@ -516,7 +841,7 @@ function TimeSheet({ date, facility, choice, time, close, select, available }: {
                           {slot.label}
                         </Text>
                       </View>
-                      {slot.booked && <Text style={b.bookedLabel}>Đã được đặt</Text>}
+
                     </TouchableOpacity>
                   );
                 })}
@@ -529,10 +854,23 @@ function TimeSheet({ date, facility, choice, time, close, select, available }: {
   );
 }
 
-const roomDomain = 'phongkhamtuxa.com';
-const roomUrl = 'https://' + roomDomain;
+function ReceiptRoom({ api, appointment }: { api: Api; appointment: Appointment }) {
+  const [url, setUrl] = useState('https://phongkhamtuxa.com');
+  useEffect(() => {
+    if (!appointment.meetingReady || appointment.status === 'PENDING_PAYMENT') return;
+    let active = true;
+    api<{ joinUrl: string }>('/appointments/' + encode(appointment.id) + '/meeting')
+      .then(info => {
+        if (active && /^(https?:\/\/|sips?:)/i.test(info.joinUrl)) setUrl(info.joinUrl);
+      })
+      .catch(() => { /* Giữ liên kết chung nếu chưa lấy được phòng riêng. */ });
+    return () => { active = false; };
+  }, [appointment, api]);
+  return <RoomLink roomUrl={url} />;
+}
 
-function RoomLink() {
+function RoomLink({ roomUrl }: { roomUrl: string }) {
+  const roomDomain = roomUrl.replace(/^https?:\/\//i, '').split(/[/?#]/)[0];
   const [message, setMessage] = useState('');
   async function copyLink() {
     try {
@@ -565,8 +903,47 @@ function RoomLink() {
   );
 }
 
-function Booking({ patient, step, back, next, exit }: {
-  patient: string;
+const paymentWindow = 5 * 60 * 1000;
+
+function secondsLeft(deadline: number) {
+  return Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+}
+
+function PaymentCountdown({ deadline, expire }: { deadline: number; expire: () => void }) {
+  const [remaining, setRemaining] = useState(() => secondsLeft(deadline));
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      clearTimeout(timer);
+      const left = secondsLeft(deadline);
+      setRemaining(left);
+      if (!left) {
+        expire();
+        return;
+      }
+      timer = setTimeout(tick, Math.max(1, deadline - Date.now() - (left - 1) * 1000));
+    };
+    tick();
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'active') tick();
+    });
+    return () => { clearTimeout(timer); listener.remove(); };
+  }, [deadline, expire]);
+
+  return (
+    <View style={{ alignItems: 'center', gap: 4 }}>
+      <Text style={s.hint}>Thời gian thanh toán còn lại</Text>
+      <Text style={[c.timer, remaining <= 60 && { color: '#B42318' }]}>
+        {pad(Math.floor(remaining / 60))}:{pad(remaining % 60)}
+      </Text>
+    </View>
+  );
+}
+
+function Booking({ api, patient, step, back, next, exit, onTimeout, onSaved }: {
+  onSaved: (appointment: Appointment) => void;
+  onTimeout: () => void;
+  api: Api; patient: string;
   step: 1 | 2 | 3 | 4; back: () => void; next: () => void; exit: () => void;
 }) {
   const { top, bottom } = useSafeAreaInsets();
@@ -578,13 +955,50 @@ function Booking({ patient, step, back, next, exit }: {
   const [choice, setChoice] = useState<Choice>();
   const [days, setDays] = useState(() => bookingDays(new Date()));
   const [day, setDay] = useState(1);
-  const [time, setTime] = useState<string>();
+  const [slot, setSlot] = useState<Slot>();
+  const time = slot && slotLabel(slot);
+  const [problem, setProblem] = useState('');
+  const [scheduleNotice, setScheduleNotice] = useState('');
+  const [revision, reload] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const locked = useRef(false);
+  const holdKeys = useRef(new Map<string,string>());
   const [review, setReview] = useState(false);
-  const [confirmed, setConfirmed] = useState(false);
+  const [confirmed, setConfirmed] = useState<Appointment>();
   const [showTimes, setShowTimes] = useState(false);
   const [now, setNow] = useState(() => new Date());
   const date = days[day].full;
-  const available = visibleSessions(date, now);
+  // Each selection or refresh has its own request, even when returning to the same date.
+  const request = useMemo(() => step === 3 && choice ? { api, choice, date, revision } : null,
+    [api, choice, date, step, revision]);
+  const [result, setResult] = useState<{ request: NonNullable<typeof request>; slots: Slot[]; error: string }>();
+  const [slowRequest, setSlowRequest] = useState<typeof request>(null);
+  const currentResult = request && result?.request === request ? result : undefined;
+  const loading = !!request && !currentResult;
+  const schedule = currentResult?.slots ?? [];
+  const scheduleError = currentResult?.error ?? '';
+  const available = availableSessions(schedule, date, now);
+  const canPickTime = available.length > 0;
+  const noSlots = !!currentResult && !scheduleError && !canPickTime;
+
+  useEffect(() => {
+    if (!request) return;
+    let alive = true;
+    const hintTimer = setTimeout(() => setSlowRequest(request), 500);
+    setProblem('');
+    fetchSlots(request.api, request.choice, request.date).then(list => {
+      if (!alive) return;
+      if (!Array.isArray(list)) throw new ApiError('Danh sách giờ khám không hợp lệ.', 502);
+      setNow(new Date());
+      setSlot(previous => list.find(item => item.id === previous?.id));
+      setResult({ request, slots: list, error: '' });
+    }).catch(e => {
+      if (!alive) return;
+      setSlot(undefined);
+      setResult({ request, slots: [], error: messageOf(e) });
+    }).finally(() => clearTimeout(hintTimer));
+    return () => { alive = false; clearTimeout(hintTimer); };
+  }, [request]);
   const refreshClock = () => setNow(new Date());
 
   useEffect(() => {
@@ -598,7 +1012,10 @@ function Booking({ patient, step, back, next, exit }: {
     };
     tick();
     const listener = AppState.addEventListener('change', state => {
-      if (state === 'active') tick();
+      if (state === 'active') {
+        tick();
+        if (step === 3) reload(n => n + 1);
+      }
     });
     return () => {
       clearTimeout(timer);
@@ -614,16 +1031,18 @@ function Booking({ patient, step, back, next, exit }: {
       setDays(current);
       setDay(Math.max(0, index));
     }
-    if (time && !available.some(group => group.times.some(slot => slot.label === time))) {
-      setTime(undefined);
+    if (!locked.current && slot && Date.parse(slot.startsAt) <= now.getTime()) {
+      setSlot(undefined);
       setReview(false);
+      setScheduleNotice('Khung giờ đã qua. Vui lòng chọn giờ khác.');
       if (step === 4) back();
     }
-  }, [now, step, days, date, available, time, back, confirmed]);
+  }, [now, step, days, date, slot, back, confirmed]);
 
   useEffect(() => {
     if (!confirmed && !review) return;
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (locked.current) return true;
       if (review) setReview(false);
       else exit();
       return true;
@@ -633,22 +1052,71 @@ function Booking({ patient, step, back, next, exit }: {
   const covered = picker || !!pending || showTimes || review;
   const [symptoms, setSymptoms] = useState('');
 
+  const [deadline, setDeadline] = useState(0);
+  const expirePayment = useCallback(() => {
+    if (locked.current || confirmed) return;
+    Keyboard.dismiss();
+    setReview(false);
+    setShowTimes(false);
+    setPicker(false);
+    setPending(undefined);
+    setFacility(facilities[0]);
+    setMethod(undefined);
+    setChoice(undefined);
+    setSlot(undefined);
+    setResult(undefined);
+    setDay(1);
+    setDays(bookingDays(new Date()));
+    setSymptoms('');
+    setProblem('');
+    setScheduleNotice('');
+    setDeadline(0);
+    onTimeout();
+  }, [confirmed, onTimeout]);
+
+  useEffect(() => {
+    if (step === 4 && !confirmed && !submitting && deadline && !secondsLeft(deadline)) expirePayment();
+  }, [step, confirmed, submitting, deadline, expirePayment]);
+
   const description = symptoms.trim();
-  const canConfirm = !!time && description.length > 0;
-  // Khi tích hợp thanh toán, dùng trạng thái do máy chủ xác nhận:
-  // const canConfirm = !!time && description.length > 0 && paymentStatus === 'PAID';
-  const ready = step === 4 ? canConfirm : member || (step === 2 ? !!choice : !!time);
-  const advance = () => {
-    if (!ready) return;
-    if (step >= 3 && !visibleSessions(date, new Date()).some(group => group.times.some(slot => slot.label === time))) {
+  const ready = !submitting && (member || (step === 2 ? !!facility && !!choice :
+    !!slot && !loading && (step === 3 || description.length > 0)));
+  const advance = async () => {
+    if (!ready || locked.current) return;
+    if (step === 4 && !secondsLeft(deadline)) {
+      expirePayment();
+      return;
+    }
+    if (slot && step >= 3 && Date.parse(slot.startsAt) <= Date.now()) {
       refreshClock();
       return;
     }
     if (step === 4) {
       Keyboard.dismiss();
-      if (review) {
-        setReview(false);
-        setConfirmed(true);
+      if (review && choice && slot) {
+        locked.current = true;
+        setSubmitting(true);
+        setProblem('');
+        try {
+          const body = { serviceId: choice.service.id, slotId: slot.id };
+          const identity = JSON.stringify(body);
+          const key = holdKeys.current.get(identity) || uuid.v4();
+          holdKeys.current.set(identity, key);
+          const saved = await api<Appointment>('/appointments', { body, key });
+          if (!saved?.id || !saved.status || !Number.isFinite(Date.parse(saved.startsAt)) || !Number.isFinite(Date.parse(saved.endsAt))) throw new ApiError('Kiểm tra mục Lịch khám trước khi thử lại.', 502);
+          onSaved(saved);
+          setConfirmed(saved);
+          setReview(false);
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 409) {
+            setScheduleNotice('Không thể đặt lịch. Lịch vừa thay đổi, vui lòng chọn lại giờ.');
+            setSlot(undefined);
+            setReview(false);
+            back();
+          } else {
+            setProblem(messageOf(e) + ' Kiểm tra Lịch khám nếu chưa rõ kết quả.');
+          }
+        } finally { locked.current = false; setSubmitting(false); }
       } else {
         setReview(true);
       }
@@ -659,9 +1127,10 @@ function Booking({ patient, step, back, next, exit }: {
       if (current[0].full !== days[0].full) {
         setDays(current);
         setDay(1);
-        setTime(undefined);
+        setSlot(undefined);
       }
     }
+    if (step === 3) setDeadline(Date.now() + paymentWindow);
     next();
   };
   useEffect(() => {
@@ -675,15 +1144,17 @@ function Booking({ patient, step, back, next, exit }: {
 
   const [failed, setFailed] = useState(false);
   if (confirmed) {
+    const pendingPayment = confirmed.status === 'PENDING_PAYMENT';
+    const title = pendingPayment || confirmed.status === 'CONFIRMED'
+      ? 'Đặt lịch thành công' : statusNames[confirmed.status] || confirmed.status;
     const details = [
-      ['👤  Họ tên', patient],
-      ['📅  Ngày khám', date],
-      ['🕐  Giờ khám', time],
+      ['👤  Họ tên', confirmed.patientName || patient],
+      ['📅  Ngày khám', bookingDays(new Date(confirmed.startsAt))[0].full],
+      ['🕐  Giờ khám', slotLabel(confirmed)],
       ['📍  Cơ sở', facility?.name],
-      ['🏥  Chuyên khoa', method?.subject === 'chuyên khoa' ? choice?.name : choice?.detail],
-      ['🩺  Bác sĩ', method?.subject === 'bác sĩ' ? choice?.name : undefined],
-      ['🏢  Phòng khám', method?.subject === 'phòng khám' ? choice?.name :
-        facility === facilities[2] ? facility.name : undefined],
+      ['🏥  Chuyên khoa', choice?.service.departmentName],
+      ['🩺  Bác sĩ', confirmed.doctorName],
+      ['🏢  Phòng khám', choice?.service.roomId],
     ];
     return (
       <View style={b.page}>
@@ -697,14 +1168,15 @@ function Booking({ patient, step, back, next, exit }: {
           <View style={[s.circle, s.logo]}>
             <Image accessibilityLabel="Bệnh viện ADEMAX" source={{ uri: logo }} style={{ width: 36, height: 36 }} />
           </View>
-          <Text style={[s.brand, s.flex]}>Đặt lịch thành công</Text>
+          <Text style={[s.brand, s.flex]}>{title}</Text>
         </View>
-        <ScrollView style={s.flex} showsVerticalScrollIndicator={false} contentContainerStyle={[b.main, { paddingTop: 30, paddingBottom: 0 }]}>
+        <ScrollView style={s.flex} showsVerticalScrollIndicator={false}
+          contentContainerStyle={[b.main, { paddingTop: 30, paddingBottom: 0 }]}>
           <View style={done.check}><Icon id={58826} size={50} color="white" /></View>
-          <Text accessibilityRole="header" style={[b.heading, b.center, done.title]}>Đặt lịch thành công</Text>
+          <Text accessibilityRole="header" style={[b.center, done.title, { fontWeight: '700' }]}>{title}</Text>
           <View style={done.code}>
             <Text style={b.copy}>Mã phòng khám từ xa</Text>
-            <RoomLink />
+            <ReceiptRoom api={api} appointment={confirmed} />
             <Text style={done.warning}>Lưu ý: Nếu bệnh nhân vào muộn quá 5 phút, lịch khám sẽ bị hủy.</Text>
           </View>
           <View style={done.details}>
@@ -746,7 +1218,7 @@ function Booking({ patient, step, back, next, exit }: {
           <Text adjustsFontSizeToFit numberOfLines={1} style={[s.brand, s.flex, { marginHorizontal: 8 }]}>
             🏥  {stages[step - 1]}
           </Text>
-          {!member && <Icon id={58837} color="white" />}
+
           <View style={{ marginLeft: 22 }}><Icon id={59645} color="white" /></View>
         </View>
       </View>
@@ -789,11 +1261,12 @@ function Booking({ patient, step, back, next, exit }: {
                   ['Bệnh nhân', patient],
                   ['Cơ sở khám', facility?.name],
                   ['Phương thức', method?.name],
-                  ['Chuyên khoa', method?.subject === 'chuyên khoa' ? choice?.name : choice?.detail],
-                  ['Bác sĩ', method?.subject === 'bác sĩ' ? choice?.name : undefined],
+                  ['Chuyên khoa', choice?.service.departmentName],
+                  ['Dịch vụ', choice?.service.name],
+                  ['Bác sĩ', choice?.doctor.displayName],
                   ['Ngày khám', date],
                   ['Giờ khám', time],
-                  ['Phòng khám', method?.subject === 'phòng khám' ? choice?.name : 'Chưa chọn'],
+                  ['Phòng khám', choice?.service.roomId || facility?.name],
                   ['Triệu chứng', description || 'Chưa có'],
                 ].map(([label, value]) => value ? (
                   <View key={label} style={c.line}>
@@ -802,11 +1275,11 @@ function Booking({ patient, step, back, next, exit }: {
                   </View>
                 ) : null)}
                 <View style={[s.row, c.fee]}>
-                  <Text style={[b.copy, s.flex]}>Phí khám</Text>
-                  <Text style={[s.title, b.active]}>000,000 VNĐ</Text>
+                  <Text style={[b.copy, s.flex]}>Phí khám:</Text>
+                  <Text style={[s.title, b.active]}>{money(choice?.service.priceVnd ?? 0)}</Text>
                 </View>
                 <Image source={{ uri: demoQr }} accessibilityLabel="Mã QR chuyển khoản demo" style={c.qr} />
-                <Text style={[b.center, s.hint]}>QR demo · Không chuyển tiền thật</Text>
+                <PaymentCountdown deadline={deadline} expire={expirePayment} />
               </View>
               <View style={c.notice}>
                 <Text style={[c.note, { fontWeight: '700', fontSize: 15 }]}>ⓘ  LƯU Ý QUAN TRỌNG</Text>
@@ -820,20 +1293,21 @@ function Booking({ patient, step, back, next, exit }: {
             <>
               <Text style={b.heading}>📅 Chọn ngày và giờ khám</Text>
               <Text style={[b.copy, { marginTop: 10 }]}>Bệnh nhân: {patient}</Text>
-              <Text style={b.copy}>{method?.name}: {choice?.name}</Text>
+              <Text style={b.copy}>{choice?.service.name} · {choice?.doctor.displayName}</Text>
               <Text style={[s.title, b.active, b.section]}>Chọn ngày khám:</Text>
-              <View style={[s.row, { gap: 10 }]}>
+              <ScrollView horizontal contentContainerStyle={{ gap: 10 }} showsHorizontalScrollIndicator={false}>
                 {days.map((date, index) => (
                   <TouchableOpacity key={date.full} accessibilityRole="radio" accessibilityState={{ checked: day === index }}
-                    style={[b.day, index === day && b.chosen]} onPress={() => {
-                      if (index !== day) setTime(undefined);
+                    style={[b.day, { flex: 0, width: 82 }, index === day && b.chosen]} onPress={() => {
+                      if (index === day && !loading) reload(n => n + 1);
+                      if (index !== day) { setScheduleNotice(''); setSlot(undefined); }
                       setDay(index);
                     }}>
                     <Text numberOfLines={1} adjustsFontSizeToFit style={[b.stage, index === day && b.white]}>{date.label}</Text>
                     <Text style={[s.title, index === day && b.white]}>{date.short}</Text>
                   </TouchableOpacity>
                 ))}
-              </View>
+              </ScrollView>
               <Text style={[s.title, b.active, b.section]}>Giờ khám:</Text>
               {time && (
                 <View style={[s.row, b.card, b.timeCard]}>
@@ -845,10 +1319,23 @@ function Booking({ patient, step, back, next, exit }: {
                   <View style={b.check}><Icon id={58826} color="white" size={18} /></View>
                 </View>
               )}
-              <TouchableOpacity accessibilityRole="button" onPress={() => { refreshClock(); setShowTimes(true); }}
-                style={[b.button, { minHeight: 55, borderWidth: 0, elevation: 2, backgroundColor: time ? '#f7f7f7' : orange }]}>
-                {time ? <Icon id={63628} color="#777" size={19} /> : <ClockIcon size={17} />}
-                <Text style={[s.brand, time && { color: '#777' }]}>{time ? 'Đổi giờ khám' : 'Chọn giờ khám'}</Text>
+              {!!scheduleNotice && <Text accessibilityRole="alert" style={login.error}>{scheduleNotice}</Text>}
+              {!!scheduleError && <Text style={login.error}>{scheduleError}</Text>}
+              {loading && slowRequest === request && <Text style={b.copy}>Đang tải giờ trống…</Text>}
+              {(noSlots || !!scheduleError) && <Text style={b.copy}>
+                {scheduleError ? 'Nhấn lại ngày đã chọn để thử lại.' : 'Không còn giờ trống. Vui lòng chọn ngày khác hoặc nhấn lại ngày này để tải lại.'}
+              </Text>}
+              <TouchableOpacity accessibilityRole="button" disabled={!canPickTime}
+                accessibilityState={{ disabled: !canPickTime }}
+                onPress={() => {
+                  const current = new Date();
+                  setNow(current);
+                  if (availableSessions(schedule, date, current).length) setShowTimes(true);
+                }}
+                style={[b.button, { marginTop: 10, minHeight: 55, borderWidth: 0,
+                  backgroundColor: !canPickTime ? '#e1e1e1' : time ? '#f7f7f7' : orange }]}>
+                {time ? <Icon id={63628} color="#777" size={19} /> : <ClockIcon size={17} color={canPickTime ? 'white' : gray} />}
+                <Text style={[s.brand, (!canPickTime || !!time) && { color: gray }]}>{time ? 'Đổi giờ khám' : 'Chọn giờ khám'}</Text>
               </TouchableOpacity>
             </>
           )}
@@ -868,13 +1355,7 @@ function Booking({ patient, step, back, next, exit }: {
                   <Text style={b.owner}>Chủ tài khoản</Text>
                 </View>
               </View>
-              <View style={[s.row, b.button, { marginTop: 16 }]}>
-                <Icon id={59390} size={19} /><Text style={b.action}>Thêm người thân</Text>
-              </View>
-              <Text style={[b.copy, b.center, { marginTop: 8 }]}>Khám cho bố mẹ, con cái? Thêm người thân để đặt lịch thay.</Text>
-              <View style={[s.row, { justifyContent: 'center', marginTop: 16, gap: 8 }]}>
-                <Icon id={59645} size={18} /><Text style={b.action}>Cần chuẩn bị gì?</Text>
-              </View>
+              <Text style={[b.copy, b.center, b.section]}>Lịch khám được đặt cho tài khoản đang đăng nhập.</Text>
             </>
           ) : (
             <>
@@ -931,7 +1412,7 @@ function Booking({ patient, step, back, next, exit }: {
                     </View>
                     <View style={s.flex}>
                       <Text style={{ color: '#777', fontSize: 16 }}>{choice?.name ?? 'Chưa chọn ' + method.subject}</Text>
-                      <Text style={[b.copy, { marginTop: 5 }]}>{choice ? choice.detail : 'Nhấn "' + method.name + '" ở trên để chọn'}</Text>
+                      <Text style={[b.copy, { marginTop: 5 }]}>{choice ? choice.degree + ' · ' + choice.detail : 'Nhấn "' + method.name + '" ở trên để chọn'}</Text>
                     </View>
                   </View>
                 </>
@@ -953,28 +1434,28 @@ function Booking({ patient, step, back, next, exit }: {
       </View>
       {review && step === 4 && (
         <View style={[s.overlay, { backgroundColor: 'rgba(0,0,0,0.54)' }]}
-          accessibilityViewIsModal onAccessibilityEscape={() => setReview(false)}>
+          accessibilityViewIsModal onAccessibilityEscape={() => !locked.current && setReview(false)}>
           <TouchableOpacity style={StyleSheet.absoluteFill} activeOpacity={1} accessibilityLabel="Đóng bảng xác nhận"
-            onPress={() => setReview(false)} />
+            onPress={() => !locked.current && setReview(false)} />
           <View style={[s.sheet, { maxHeight: '92%', paddingHorizontal: 0 }]}>
             <View style={[s.handle, { alignSelf: 'center', marginVertical: 12 }]} />
             <View style={[s.row, c.reviewHeader]}>
               <Icon id={60007} />
               <Text style={[s.title, s.flex, { fontSize: 18 }]}>Xác nhận đặt lịch</Text>
               <TouchableOpacity accessibilityRole="button" accessibilityLabel="Đóng" style={b.tool}
-                onPress={() => setReview(false)}>
+                onPress={() => !locked.current && setReview(false)}>
                 <Text style={{ fontSize: 28, color: '#222' }}>×</Text>
               </TouchableOpacity>
             </View>
             <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={c.reviewBody}>
               {[
                 ['👤', 'Họ tên', patient],
-                ['🏥', 'Chuyên khoa', method?.subject === 'chuyên khoa' ? choice?.name : choice?.detail],
-                ['🩺', 'Bác sĩ', method?.subject === 'bác sĩ' ? choice?.name : undefined],
+                ['🏥', 'Chuyên khoa', choice?.service.departmentName],
+                ['🩺', 'Bác sĩ', choice?.doctor.displayName],
+                ['🏥', 'Dịch vụ', choice?.service.name],
                 ['📅', 'Ngày khám', date],
                 ['🕐', 'Giờ khám', time],
-                ['🏢', 'Phòng khám', method?.subject === 'phòng khám' ? choice?.name :
-                  facility === facilities[2] ? facility.name : 'Chưa chọn'],
+                ['🏢', 'Phòng khám', choice?.service.roomId || facility?.name],
                 ['📝', 'Triệu chứng', description],
               ].map(([icon, label, value]) => value ? (
                 <View key={label} style={c.line}>
@@ -985,13 +1466,13 @@ function Booking({ patient, step, back, next, exit }: {
               <View style={[s.row, c.reviewNote]}>
                 <Text style={[b.active, { fontSize: 20, color: '#0277BD' }]}>ⓘ</Text>
                 <Text style={[s.flex, b.copy, { fontStyle: 'italic', color: '#03699F' }]}>
-                  Sau khi đặt lịch thành công, bạn sẽ nhận được thông báo xác nhận.
+                  {problem || (submitting ? 'Đang gửi yêu cầu đặt lịch…' : 'Sau khi đặt lịch thành công, bạn sẽ nhận được thông báo xác nhận.')}
                 </Text>
               </View>
             </ScrollView>
             <View style={[s.row, c.reviewActions, { paddingBottom: bottom + 16 }]}>
               <TouchableOpacity accessibilityRole="button" style={[c.reviewButton, { borderColor: '#bbb' }]}
-                onPress={() => setReview(false)}>
+                onPress={() => !locked.current && setReview(false)}>
                 <Text style={{ color: '#665398', fontSize: 16, fontWeight: '600' }}>Hủy</Text>
               </TouchableOpacity>
               <TouchableOpacity accessibilityRole="button" disabled={!ready} onPress={advance}
@@ -1004,18 +1485,21 @@ function Booking({ patient, step, back, next, exit }: {
       )}
       {showTimes && facility && choice && (
         <TimeSheet available={available} facility={facility.name} choice={choice} date={days[day].full} time={time}
+          loading={loading} problem={scheduleError} refresh={() => reload(n => n + 1)}
           close={() => setShowTimes(false)} select={value => {
             const current = new Date();
             setNow(current);
-            if (!visibleSessions(date, current).some(group => group.times.some(slot => !slot.booked && slot.label === value))) return;
-            setTime(value);
+            if (Date.parse(value.startsAt) <= current.getTime()) return;
+            setScheduleNotice('');
+            setSlot(value);
             setShowTimes(false);
           }} />
       )}
       {pending && (
-        <MethodSheet item={pending} selected={pending === method ? choice : undefined}
+        <MethodSheet api={api} item={pending} selected={pending === method ? choice : undefined}
           close={() => setPending(undefined)} choose={row => {
-            if (method !== pending || choice?.name !== row.name) setTime(undefined);
+            setSlot(undefined);
+            setScheduleNotice('');
             setChoice(row);
             setMethod(pending);
             setPending(undefined);
@@ -1044,9 +1528,9 @@ function Booking({ patient, step, back, next, exit }: {
                     style={[s.row, b.facilityRow, active && { backgroundColor: '#FFF6EF', borderRadius: 8 }]}
                     onPress={() => {
                       if (facility !== place) {
-                        setTime(undefined);
+                        setSlot(undefined);
                         setChoice(undefined);
-                        setMethod(place === facilities[2] ? methods[1] : undefined);
+                        setMethod(methods[1]);
                       }
                       setFacility(place);
                       setPicker(false);
@@ -1089,6 +1573,7 @@ const done = StyleSheet.create({
 });
 
 const c = StyleSheet.create({
+  timer: { color: '#B83B10', fontSize: 24, fontWeight: '700', fontVariant: ['tabular-nums'] },
   reviewHeader: { paddingLeft: 20, paddingRight: 12, gap: 12, minHeight: 70 },
   reviewBody: { padding: 20, gap: 13 },
   reviewLabel: { width: '34%', color: '#242124', fontSize: 14, fontWeight: '500', lineHeight: 20 },
